@@ -100,7 +100,8 @@ public sealed class LlmAgentBrain : IAgentBrain
     public static List<AiChatMessage> BuildMessages(AgentTurnContext context, FeatureFlags? features = null)
     {
         var p = context.Profile;
-        bool h4 = (features ?? new FeatureFlags()).IsEnabled("H4");
+        var flags = features ?? new FeatureFlags();
+        bool h4 = flags.IsEnabled("H4");
         var sb = new StringBuilder();
         sb.AppendLine("You are an agent inside JARVIS, a Windows desktop assistant. Reply with exactly ONE JSON object. No markdown.");
         sb.AppendLine($"Name: {p.Name}. Role: {p.Role}.");
@@ -137,6 +138,13 @@ public sealed class LlmAgentBrain : IAgentBrain
         sb.AppendLine("- browser.navigate {tab_id,url}; browser.read {tab_id}; browser.diagnose {tab_id}; browser.list_tabs {}; browser.close_tab {tab_id}.");
         sb.AppendLine("- browser.click {tab_id,name,scope?} clickable roles: button, link, menuitem, tab, option, checkbox, radio, combobox, textbox. browser.double_click; browser.right_click; browser.dom_click {tab_id,name,scope?}. browser.type {tab_id,name,text}. browser.select {tab_id,name,choice}. browser.press {tab_id,keys} e.g. Enter, Escape, Control+A. browser.scroll {tab_id,distance_px}.");
         sb.AppendLine("- browser.verify {tab_id,expect} checks the page now. browser.parallel {ops:[...],max_concurrency?} runs several browser operations at once; it cannot be auto-verified.");
+        if (flags.IsEnabled("B1")) sb.AppendLine("- B1 tab leases: one worker owns a tab at a time. The harness adds worker=<your name> to your browser actions; a tab owned by another worker fails with tab_busy. browser.claim_tab {tab_id,worker} and browser.release_tab {tab_id,worker} manage a lease. Do not use a tab that belongs to another agent.");
+        if (flags.IsEnabled("B2")) sb.AppendLine("- B2 windows and browsing: browser.open_window {url}; browser.tab_group {tab_id,group}; browser.history {tab_id,action} back or forward or reload; browser.bookmarks {action:list|add|remove,name?,url?}; browser.zoom {tab_id,level 0.25 to 3}; browser.downloads {} lists files saved in the browser Downloads folder.");
+        if (flags.IsEnabled("B3")) sb.AppendLine("- B3 more targets (also inside same-origin iframes and open shadow DOM): browser.hover {tab_id,name}; browser.drag {tab_id,from,to}; browser.check {tab_id,name,checked?}; browser.upload {tab_id,name,files:[full paths]}; browser.canvas_click {tab_id,x,y,name?}.");
+        if (flags.IsEnabled("B4")) sb.AppendLine("- B4 tables and lists: browser.extract_table {tab_id,table?,format?}; browser.extract_list {tab_id,list?,format?}; browser.extract_paginated {tab_id,next,max_pages?,table?,format?}. format is rows (default), csv or xlsx; csv and xlsx save a file under the JARVIS exports folder.");
+        if (flags.IsEnabled("B5")) sb.AppendLine("- B5 page watcher: browser.watch_add {tab_id,selector?,label?,interval_s?} sends a watch event when the text changes; browser.watch_list {}; browser.watch_remove {watcher_id}.");
+        if (flags.IsEnabled("B6")) sb.AppendLine("- B6 targeting order: API, saved skill, DOM, network, vision, input, ask. Call browser.target_plan {tab_id,name,api?,fallback_point?} before hard page work. browser.locate {tab_id,name} checks one DOM target; browser.network {tab_id,pattern?} shows captured request paths only (no headers or bodies).");
+        if (flags.IsEnabled("B7")) sb.AppendLine("- B7 safety: a security check (CAPTCHA) stops the action and asks the user to solve it; never try to bypass it. A site that rate-limits returns rate_limited; wait, then try again. browser.diagnose shows challenge flags.");
         sb.AppendLine("- expect for browser: {url_contains, title_contains, text_contains:[...], text_absent:[...]}. Give at least one specific check that proves the result, e.g. the typed message text or the new page title.");
         sb.AppendLine("Desktop tools (coordinates are a 0..1000 grid; expect is checked on the foreground window):");
         sb.AppendLine("- desktop.observe {} reads the foreground window; desktop.screenshot {} saves a screen image; desktop.focus {title_contains} brings a window to the front.");

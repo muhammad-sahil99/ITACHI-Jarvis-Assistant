@@ -24,8 +24,8 @@ class FeatureStoreTests(unittest.TestCase):
 
     def test_defaults_match_the_audit(self):
         self.assertEqual(len(DEFAULT_FEATURES), 67)
-        self.assertEqual(sum(1 for v in DEFAULT_FEATURES.values() if v), 37)  # 4 DONE + 33 PARTIAL
-        self.assertEqual(sum(1 for v in DEFAULT_FEATURES.values() if not v), 30)  # MISSING
+        self.assertEqual(sum(1 for v in DEFAULT_FEATURES.values() if v), 39)  # 4 DONE + 35 PARTIAL (B group built)
+        self.assertEqual(sum(1 for v in DEFAULT_FEATURES.values() if not v), 28)  # MISSING
         self.assertTrue(DEFAULT_FEATURES["C1"])
         self.assertFalse(DEFAULT_FEATURES["A4"])
         self.assertEqual(self.store.load(), DEFAULT_FEATURES)
@@ -39,7 +39,7 @@ class FeatureStoreTests(unittest.TestCase):
         saved = json.loads(self.store.path.read_text(encoding="utf-8"))
         self.assertEqual(saved["version"], 1)
         self.assertTrue(saved["features"]["A4"])
-        self.assertFalse(saved["features"]["B4"])  # other switches keep their defaults
+        self.assertFalse(saved["features"]["E2"])  # other switches keep their defaults
         if os.name == "posix":
             self.assertEqual(stat.S_IMODE(self.store.path.stat().st_mode), 0o600)
         self.store.set("A4", False)
@@ -64,7 +64,7 @@ class FeatureStoreTests(unittest.TestCase):
         self.store.set("A4", True)
         raw = json.loads(self.store.path.read_text(encoding="utf-8"))
         # Simulate an older file that lacks most switches.
-        raw["features"] = {"A4": True, "B4": False}
+        raw["features"] = {"A4": True, "E2": False}
         self.store.path.write_text(json.dumps(raw), encoding="utf-8")
         merged = self.store.ensure()
         self.assertTrue(merged["A4"])
@@ -188,15 +188,15 @@ class SidecarFoundationRouteTests(unittest.TestCase):
         out = self.disp.dispatch("features.get", {})
         self.assertEqual(out["version"], 1)
         self.assertEqual(len(out["features"]), 67)
-        self.assertFalse(out["features"]["B4"])
-        out = self.disp.dispatch("features.set", {"feature_id": "B4", "enabled": True})
-        self.assertTrue(out["features"]["B4"])
-        self.assertTrue(FeatureStore(self.home).is_enabled("B4"))
+        self.assertFalse(out["features"]["A4"])
+        out = self.disp.dispatch("features.set", {"feature_id": "A4", "enabled": True})
+        self.assertTrue(out["features"]["A4"])
+        self.assertTrue(FeatureStore(self.home).is_enabled("A4"))
         with self.assertRaises(Exception) as bad_id:
             self.disp.dispatch("features.set", {"feature_id": "nope", "enabled": True})
         self.assertEqual(getattr(bad_id.exception, "code", ""), "bad_request")
         with self.assertRaises(Exception) as bad_value:
-            self.disp.dispatch("features.set", {"feature_id": "B4", "enabled": "yes"})
+            self.disp.dispatch("features.set", {"feature_id": "A4", "enabled": "yes"})
         self.assertEqual(getattr(bad_value.exception, "code", ""), "bad_request")
 
     def test_tools_list_matches_real_methods(self):
@@ -208,6 +208,8 @@ class SidecarFoundationRouteTests(unittest.TestCase):
             self.assertNotIn(wrong, browser | desktop)
         # Real names are present.
         for real in ("browser.open_tab", "browser.read", "browser.diagnose", "browser.dom_click", "browser.parallel", "browser.list_tabs", "browser.close_tab"):
+            self.assertIn(real, browser)
+        for real in ("browser.hover", "browser.drag", "browser.check", "browser.upload", "browser.canvas_click", "browser.extract_table", "browser.extract_list", "browser.extract_paginated", "browser.watch_add", "browser.network", "browser.target_plan", "browser.open_window", "browser.tab_group", "browser.history", "browser.bookmarks", "browser.zoom", "browser.downloads", "browser.claim_tab", "browser.release_tab"):
             self.assertIn(real, browser)
         for real in ("desktop.observe", "desktop.focus", "desktop.screenshot", "desktop.right_click"):
             self.assertIn(real, desktop)

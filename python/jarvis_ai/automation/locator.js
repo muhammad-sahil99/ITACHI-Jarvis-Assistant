@@ -12,7 +12,8 @@ function locate(action, name, scope, choice) {
   const selector = {
     type: `input:not(${buttons}), textarea`,
     select: "select",
-    click: `button, a[href], input:is(${buttons}), [role=button], [role=link], [role=menuitem], [role=tab], [role=checkbox], [role=radio], summary`,
+    click: `button, a[href], input:is(${buttons}), [role=button], [role=link], [role=menuitem], [role=tab], [role=checkbox], [role=radio], [role=switch], [role=combobox], [role=option], [role=menuitemcheckbox], [role=menuitemradio], summary`,
+    drag: `[draggable=true], button, a[href], [role=button], [role=slider], [role=option], [role=listitem], [role=tab], input, textarea, select, img, canvas, [aria-label]`,
   }[action];
   if (!selector || !wanted) return null;
   const visible = (el) =>
@@ -24,6 +25,7 @@ function locate(action, name, scope, choice) {
 
   function kind(el) {
     if (el.closest(unavailable)) return;
+    if (action === "drag") return "drag";
     if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement || el instanceof HTMLSelectElement) {
       const type = (el.type || "").toLowerCase();
       if (action === "click") {
@@ -39,13 +41,16 @@ function locate(action, name, scope, choice) {
     }
     if (action !== "click") return;
     if (el instanceof HTMLAnchorElement) {
-      if (el.hasAttribute("download") || (el.target && el.target !== "_self")) return;
+      if (el.target && el.target !== "_self") return;
       return "link";
     }
-    if (el instanceof HTMLButtonElement || el.getAttribute("role") === "button" || el.getAttribute("role") === "tab") return "button";
-    if (el.getAttribute("role") === "link") return "link";
-    if (el.getAttribute("role") === "menuitem") return "menuitem";
-    if (el.getAttribute("role") === "checkbox" || el.getAttribute("role") === "radio") return "checkbox";
+    const role = el.getAttribute("role");
+    if (el instanceof HTMLButtonElement || role === "button" || role === "tab") return "button";
+    if (role === "link") return "link";
+    if (role === "menuitem") return "menuitem";
+    if (role === "checkbox" || role === "radio" || role === "switch" || role === "menuitemcheckbox" || role === "menuitemradio") return "checkbox";
+    if (role === "option") return "option";
+    if (role === "combobox") return "combobox";
     if (el instanceof HTMLSummaryElement) return "button";
   }
 
@@ -78,6 +83,20 @@ function locate(action, name, scope, choice) {
     return labelText(el);
   }
 
+  // Open shadow roots inside a root, bounded so a huge component tree is refused, not scanned forever.
+  function rootsUnder(root) {
+    const out = [root];
+    for (let i = 0; i < out.length; i++) {
+      for (const el of out[i].querySelectorAll("*")) {
+        if (el.shadowRoot && !out.includes(el.shadowRoot)) {
+          if (out.length >= 64) return null;
+          out.push(el.shadowRoot);
+        }
+      }
+    }
+    return out;
+  }
+
   // A modal dialog limits the search to itself. Two unrelated modal dialogs are ambiguous.
   function activeRoot() {
     let root = document, found = false;
@@ -91,14 +110,22 @@ function locate(action, name, scope, choice) {
 
   function container(root) {
     if (!inside) return root;
-    const groups = root.querySelectorAll("section, article, form, fieldset, tr, dialog, [role=region], [role=group], [role=row], [role=dialog], [role=alertdialog], li");
-    if (groups.length > 500) return null;
+    const roots = rootsUnder(root);
+    if (!roots) return null;
+    const groupSelector = "section, article, form, fieldset, tr, dialog, [role=region], [role=group], [role=row], [role=dialog], [role=alertdialog], li";
     let match;
-    for (const el of root === document ? groups : [root, ...groups]) {
-      if (!visible(el) || el.closest(unavailable)) continue;
-      if (normalize(label(el, true)) !== inside) continue;
-      if (match) return null;
-      match = el;
+    let total = 0;
+    for (const searchRoot of roots) {
+      const groups = Array.from(searchRoot.querySelectorAll(groupSelector));
+      if (searchRoot === root && root !== document && root.nodeType === 1) groups.unshift(root);
+      total += groups.length;
+      if (total > 500) return null;
+      for (const el of groups) {
+        if (!visible(el) || el.closest(unavailable)) continue;
+        if (normalize(label(el, true)) !== inside) continue;
+        if (match) return null;
+        match = el;
+      }
     }
     return match;
   }
@@ -121,6 +148,8 @@ function locate(action, name, scope, choice) {
   function stateOf(el, role) {
     if (role === "select") return el.selectedIndex;
     if (role === "checkbox" || role === "radio") return el instanceof HTMLInputElement ? el.checked : el.getAttribute("aria-checked");
+    if (role === "option") { const selected = el.getAttribute("aria-selected"); return selected === "true" || selected === "false" ? selected === "true" : undefined; }
+    if (role === "combobox") { const expanded = el.getAttribute("aria-expanded"); return expanded === "true" || expanded === "false" ? expanded === "true" : undefined; }
     if (role === "button" || role === "menuitem" || role === "tab") {
       const expanded = el.getAttribute("aria-expanded") || el.getAttribute("aria-selected");
       if (expanded === "true" || expanded === "false") return expanded === "true";
@@ -140,37 +169,48 @@ function locate(action, name, scope, choice) {
     if (!root) return null;
     const group = container(root);
     if (!group) return group;
-    const nodes = group.querySelectorAll(selector);
-    if (nodes.length > 2500) return null;
+    const roots = rootsUnder(group);
+    if (!roots) return null;
     let result;
-    for (const el of nodes) {
-      if (!visible(el) || normalize(label(el)) !== wanted) continue;
-      const box = el.getBoundingClientRect();
-      if (box.width < 3 || box.height < 3) continue;
-      const role = kind(el);
-      if (!role) return null;
-      const option = action === "select" ? optionFor(el) : undefined;
-      if (option === null) return null;
-      const hit = document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2);
-      // A control inside a same-origin iframe or shadow root is not returned by elementFromPoint here.
-      // Only accept it when the hit test resolves to the element or one of its own children.
-      const covered = !hit || !(el === hit || el.contains(hit));
-      const onScreen = box.x >= 0 && box.y >= 0 && box.right <= innerWidth && box.bottom <= innerHeight;
-      if (result) return null; // more than one control with this name: refuse
-      result = {
-        el, group, option,
-        ready: !covered && onScreen && !el.matches(":disabled, [aria-disabled=true i]") &&
-          !el.closest("[aria-disabled=true i], [aria-busy=true i], [inert]") && (action !== "select" || !!option),
-        state: stateOf(el, role),
-        info: { role, x: box.x, y: box.y, width: box.width, height: box.height, viewportWidth: innerWidth, viewportHeight: innerHeight },
-      };
+    let total = 0;
+    for (const searchRoot of roots) {
+      const nodes = searchRoot.querySelectorAll(selector);
+      total += nodes.length;
+      if (total > 2500) return null;
+      for (const el of nodes) {
+        if (!visible(el) || normalize(label(el)) !== wanted) continue;
+        const box = el.getBoundingClientRect();
+        if (box.width < 3 || box.height < 3) continue;
+        const role = kind(el);
+        if (!role) return null;
+        const option = action === "select" ? optionFor(el) : undefined;
+        if (option === null) return null;
+        const ownerRoot = el.getRootNode();
+        const hit = (ownerRoot && typeof ownerRoot.elementFromPoint === "function" ? ownerRoot : document).elementFromPoint(box.x + box.width / 2, box.y + box.height / 2);
+        // Only accept the target when the hit test resolves to the element or one of its own children.
+        const covered = !hit || !(el === hit || el.contains(hit));
+        const onScreen = box.x >= 0 && box.y >= 0 && box.right <= innerWidth && box.bottom <= innerHeight;
+        if (result) return null; // more than one control with this name: refuse
+        result = {
+          el, group, option,
+          ready: !covered && onScreen && !el.matches(":disabled, [aria-disabled=true i]") &&
+            !el.closest("[aria-disabled=true i], [aria-busy=true i], [inert]") && (action !== "select" || !!option),
+          state: stateOf(el, role),
+          info: { role, x: box.x, y: box.y, width: box.width, height: box.height, viewportWidth: innerWidth, viewportHeight: innerHeight },
+        };
+      }
     }
     return result;
   }
 
+  function close(x, y) {
+    if (typeof x === "number" && typeof y === "number") return Math.abs(x - y) < 0.6;
+    return x === y;
+  }
+
   function same(a, b) {
     return !!a?.ready && !!b?.ready && a.el === b.el && a.group === b.group && a.option === b.option && a.state === b.state &&
-      Object.keys(a.info).every((k) => Math.abs(a.info[k] - b.info[k]) < 0.6);
+      Object.keys(a.info).every((k) => close(a.info[k], b.info[k]));
   }
 
   function inactive() { stale = true; }
@@ -199,7 +239,7 @@ function locate(action, name, scope, choice) {
           target = now;
           observer.observe(target.el, { attributes: true, childList: true, characterData: true, subtree: true });
           for (let a = target.el.parentElement; a; a = a.parentElement) observer.observe(a, { attributes: true, childList: true });
-          return resolve(target.info);
+          return resolve({ ...target.info, state: target.state });
         }
         last = now;
         if (Date.now() - started > 1800) return resolve(null);
@@ -254,7 +294,7 @@ function locate(action, name, scope, choice) {
     const { el, option, state, info } = target;
     if (action === "click") {
       HTMLElement.prototype.click.call(el);
-      if (typeof state === "boolean") {
+      if (typeof state === "boolean" && info.role !== "option" && info.role !== "combobox") {
         const expected = info.role === "radio" || !state;
         return confirm(() => stateOf(el, info.role) === expected);
       }

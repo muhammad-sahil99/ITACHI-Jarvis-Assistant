@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__
-from .automation.service import BROWSER_OPS, DESKTOP_OPS, ActionError, AutomationService, platform_summary
+from .automation.service import BROWSER_OPS, DESKTOP_OPS, OP_FEATURES, ActionError, AutomationService, platform_summary
 from .bridge import BridgeError, BridgeServer
 from .config import ConfigStore, jarvis_home
 from .connectors.base import ConnectorError, ConnectorStatus
@@ -56,7 +56,12 @@ class Dispatcher:
                     return str(p["keys"][0].get("value") or "") or None
             return None
 
-        self.automation = AutomationService(self.home, emit=self.emit)
+        self.automation = AutomationService(
+            self.home, emit=self.emit,
+            features=lambda fid: self._features().is_enabled(fid),
+            api_lookup=lambda host, hint: self._api_lookup(host, hint),
+            skill_lookup=lambda host, name: self._skill_lookup(host, name),
+        )
         self.voice = VoiceService(openai_key, self.home, transport=transport)
         self.connectors = ConnectorRegistry(
             self.automation, self.voice, self.home, emit=self.emit, transport=transport,
@@ -211,10 +216,68 @@ class Dispatcher:
         status["error"] = status.get("error") or self.vault_error or getattr(self.store, "last_vault_error", "")
         return status
 
+    # B6: which official API connector fits a site, and which saved skill matches a target.
+    _SITE_API = {"slack.com": "slack", "notion.so": "notion", "notion.site": "notion", "linear.app": "linear", "trello.com": "trello"}
+
+    def _api_lookup(self, host: str, hint: Any) -> dict[str, Any] | None:
+        cid = ""
+        if isinstance(hint, dict) and hint.get("connector"):
+            cid = str(hint.get("connector")).strip().lower()
+        else:
+            for domain, name in self._SITE_API.items():
+                if host == domain or host.endswith("." + domain):
+                    cid = name
+                    break
+        if not cid or cid not in self.connectors.api:
+            return None
+        conn = self.connectors.get(cid)
+        if conn.status().state != "ready":
+            return None
+        actions = list(getattr(conn, "actions", []) or [])
+        action = str(hint.get("action") or "").strip() if isinstance(hint, dict) else ""
+        if action and action not in actions:
+            return None
+        return {
+            "connector": cid, "actions": actions,
+            "method": f"connector.{cid}.{action}" if action else None,
+            "reason": "This site has a connected official API connector. Prefer an API action.",
+        }
+
+    def _skill_lookup(self, host: str, name: str) -> dict[str, Any] | None:
+        path = self.home / "skills.json"
+        if not path.exists():
+            return None
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        items = raw.get("skills") if isinstance(raw, dict) else raw
+        if not isinstance(items, list):
+            return None
+        wanted = " ".join(str(name or "").split()).lower()
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            site = str(item.get("site") or "").strip().lower().rstrip(".")
+            title = " ".join(str(item.get("name") or item.get("title") or item.get("goal") or "").split()).lower()
+            if not site and not title:
+                continue
+            if wanted and title != wanted:
+                continue
+            if site and not (host == site or host.endswith("." + site)):
+                continue
+            steps = item.get("steps")
+            return {
+                "skill_id": str(item.get("id") or title or site)[:60], "name": title or site, "site": site,
+                "steps": len(steps) if isinstance(steps, list) else 0,
+                "reason": "A saved skill matches this site and target. Follow its recorded steps.",
+            }
+        return None
+
     def tools_list(self, _p: dict[str, Any]) -> dict[str, Any]:
         """Every action the agent may name, taken from the real dispatch tables."""
         return {
-            "browser": [f"browser.{op}" for op in BROWSER_OPS],
+            "browser": [f"browser.{op}" for op in BROWSER_OPS if op not in OP_FEATURES or self._features().is_enabled(OP_FEATURES[op])],
             "desktop": [f"desktop.{op}" for op in DESKTOP_OPS],
             "connectors": {cid: [f"connector.{cid}.{action}" for action in actions] for cid, actions in self.connectors.actions().items()},
             "memory": ["memory.remember", "memory.forget"],

@@ -82,7 +82,8 @@ public class LlmAgentBrainTests
         // Switch store and data version are reachable over the bridge.
         var features = await bridge.CallAsync("features.get");
         Assert.Equal(1, features.GetProperty("version").GetInt32());
-        Assert.False(features.GetProperty("features").GetProperty("B4").GetBoolean());
+        Assert.True(features.GetProperty("features").GetProperty("B4").GetBoolean()); // B group built
+        Assert.False(features.GetProperty("features").GetProperty("E2").GetBoolean());
         Assert.True(features.GetProperty("features").GetProperty("C1").GetBoolean());
         var info = await bridge.CallAsync("system.info");
         Assert.Equal(2, info.GetProperty("data_version").GetInt32());

@@ -78,6 +78,11 @@ public sealed class TaskHarness
         "two_factor_required", "two_factor", "needs_2fa", "verification_required",
     };
 
+    private static readonly HashSet<string> ChallengeCodes = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "challenge_required", "captcha", "captcha_required",
+    };
+
     private readonly IActionGateway _gateway;
     private readonly IApprovalPolicy _policy;
     private readonly LeaseManager? _leases;
@@ -116,6 +121,8 @@ public sealed class TaskHarness
         bool h2 = _features.IsEnabled("H2") && _ledger is not null;
         bool h3 = _features.IsEnabled("H3");
         bool h5 = _features.IsEnabled("H5") && _prompts is not null;
+        bool b1 = _features.IsEnabled("B1");
+        bool b7 = _features.IsEnabled("B7");
 
         var attempts = new List<ActionAttempt>();
         var failed = new HashSet<string>(StringComparer.Ordinal);
@@ -124,6 +131,13 @@ public sealed class TaskHarness
         {
             ct.ThrowIfCancellationRequested();
             var args = Merge(action.Args, variant.AddArgs);
+            string? actionTabId = null;
+            if (variant.Method.StartsWith("browser.", StringComparison.Ordinal))
+            {
+                actionTabId = ArgText(args, "tab_id");
+                // B1: every browser action carries the worker name so one worker owns a tab at a time.
+                if (b1 && ArgText(args, "worker") is null) args["worker"] = agent;
+            }
             string fingerprint = Fingerprint(variant.Method, action.Target, args);
             if (!failed.Add(fingerprint)) continue; // never repeat a failed method + target + arguments
             var candidate = action.CloneWith(variant.Method, args);
@@ -153,11 +167,13 @@ public sealed class TaskHarness
                 return new ActionOutcome { Verified = false, VerifyState = VerificationState.Failed, Method = variant.Method, Detail = $"Not approved: {variant.Method} on {action.Target}. No further method was tried.", Attempts = attempts, BlockCode = "not_approved" };
             }
 
+            string? resource = action.Resource;
+            if (string.IsNullOrWhiteSpace(resource) && b1 && actionTabId is not null) resource = "browser:" + actionTabId;
             IDisposable? lease = null;
             try
             {
-                if (!string.IsNullOrWhiteSpace(action.Resource) && _leases is not null)
-                    lease = await _leases.AcquireAsync(action.Resource!, agent, TimeSpan.FromSeconds(60), ct).ConfigureAwait(false);
+                if (!string.IsNullOrWhiteSpace(resource) && _leases is not null)
+                    lease = await _leases.AcquireAsync(resource!, agent, TimeSpan.FromSeconds(60), ct).ConfigureAwait(false);
 
                 ActionResult executed;
                 try { executed = await _gateway.ExecuteAsync(candidate, ct).ConfigureAwait(false); }
@@ -181,6 +197,34 @@ public sealed class TaskHarness
                         catch (BridgeException e) { executed = new ActionResult(false, e.Message, default, e.Code); }
                         catch (Exception e) { executed = new ActionResult(false, "The one-time code could not be submitted: " + e.Message, default, "two_factor_failed"); }
                     }
+                }
+
+                // B7: a security check is a question for the user, never something JARVIS bypasses.
+                if (b7 && !executed.Ok && IsChallengeCode(executed.Code))
+                {
+                    string? solved = _prompts is null ? null : await AskChallengeAsync(candidate, agent, ct).ConfigureAwait(false);
+                    if (solved is null)
+                    {
+                        const string blocked = "Stopped at a security check. The user must solve it in the browser; JARVIS does not try to bypass it.";
+                        attempts.Add(new ActionAttempt(variant.Method, fingerprint, true, false, blocked, "challenge_required", VerificationState.Failed));
+                        return new ActionOutcome { Verified = false, VerifyState = VerificationState.Failed, Method = variant.Method, Detail = blocked, Attempts = attempts, BlockCode = "challenge_required" };
+                    }
+                    try { executed = await _gateway.ExecuteAsync(candidate, ct).ConfigureAwait(false); }
+                    catch (OperationCanceledException) { throw; }
+                    catch (BridgeException e) { executed = new ActionResult(false, e.Message, default, e.Code); }
+                    catch (Exception e) { executed = new ActionResult(false, $"{variant.Label} failed: {e.Message}", default, "exception"); }
+                    if (!executed.Ok && IsChallengeCode(executed.Code))
+                    {
+                        const string still = "The security check is still on the page. Ask the user to finish it, then try again.";
+                        attempts.Add(new ActionAttempt(variant.Method, fingerprint, true, false, still, "challenge_required", VerificationState.Failed));
+                        return new ActionOutcome { Verified = false, VerifyState = VerificationState.Failed, Method = variant.Method, Detail = still, Attempts = attempts, BlockCode = "challenge_required" };
+                    }
+                }
+                // B7: when the site asks JARVIS to slow down, stop instead of hammering it with other methods.
+                if (b7 && !executed.Ok && string.Equals(executed.Code, "rate_limited", StringComparison.OrdinalIgnoreCase))
+                {
+                    attempts.Add(new ActionAttempt(variant.Method, fingerprint, true, false, executed.Detail, "rate_limited", VerificationState.Failed));
+                    return new ActionOutcome { Verified = false, VerifyState = VerificationState.Failed, Method = variant.Method, Detail = executed.Detail, Attempts = attempts, BlockCode = "rate_limited" };
                 }
 
                 if (!executed.Ok)
@@ -229,6 +273,18 @@ public sealed class TaskHarness
     }
 
     private static bool IsTwoFactorCode(string? code) => !string.IsNullOrWhiteSpace(code) && TwoFactorCodes.Contains(code.Trim());
+
+    private static bool IsChallengeCode(string? code) => !string.IsNullOrWhiteSpace(code) && ChallengeCodes.Contains(code.Trim());
+
+    private async Task<string?> AskChallengeAsync(PlannedAction candidate, string agent, CancellationToken ct)
+    {
+        var prompt = new UserPromptRequest(
+            Guid.NewGuid().ToString("N")[..12], agent, "challenge", "Security check",
+            $"Solve the security check on the page for {candidate.Method} on {candidate.Target} in the browser window, then type done and send. JARVIS does not solve or bypass it.",
+            candidate.Target ?? "");
+        string? answer = await _prompts!.AskAsync(prompt, ct).ConfigureAwait(false);
+        return string.IsNullOrWhiteSpace(answer) ? null : answer.Trim();
+    }
 
     private async Task<string?> AskTwoFactorAsync(PlannedAction candidate, ActionResult executed, string agent, CancellationToken ct)
     {
