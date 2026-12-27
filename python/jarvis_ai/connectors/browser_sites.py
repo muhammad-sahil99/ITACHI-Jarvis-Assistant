@@ -16,6 +16,7 @@ from .base import Connector, ConnectorError, ConnectorStatus
 class BrowserSiteConnector(Connector):
     build_level = "shell"
     transport = "browser"
+    actions = ["open", "read_page", "click", "type"]
 
     def __init__(self, automation, *, id: str, name: str, url: str, capabilities: list[str] | None = None, missing: list[str] | None = None, emit=None):
         super().__init__()

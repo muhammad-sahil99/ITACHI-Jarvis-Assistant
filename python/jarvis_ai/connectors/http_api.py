@@ -53,6 +53,7 @@ class SlackConnector(ApiConnector):
     name = "Slack"
     transport = "api"
     capabilities = ["list_channels", "read_messages", "send_message", "verify_sent"]
+    actions = ["list_channels", "read_messages", "send_message"]
     missing = ["OAuth browser sign-in", "search", "files"]
 
     def connect(self, args: dict[str, Any]) -> ConnectorStatus:
@@ -115,6 +116,7 @@ class NotionConnector(ApiConnector):
     name = "Notion"
     transport = "api"
     capabilities = ["search", "create_page", "retrieve_page", "verify_page"]
+    actions = ["search", "create_page", "retrieve_page"]
     missing = ["OAuth browser sign-in", "update_page", "databases schema discovery"]
 
     _VERSION = "2022-06-28"
@@ -193,6 +195,7 @@ class LinearConnector(ApiConnector):
     name = "Linear"
     transport = "api"
     capabilities = ["list_teams", "create_issue", "search_issues", "verify_issue"]
+    actions = ["list_teams", "create_issue", "search_issues", "retrieve_issue"]
     missing = ["OAuth browser sign-in", "update_issue", "comments"]
 
     _URL = "https://api.linear.app/graphql"
@@ -273,6 +276,7 @@ class TrelloConnector(ApiConnector):
     name = "Trello"
     transport = "api"
     capabilities = ["list_boards", "list_lists", "create_card", "verify_card"]
+    actions = ["list_boards", "list_lists", "create_card", "retrieve_card"]
     missing = ["OAuth browser sign-in", "move_card", "comments", "attachments"]
 
     _BASE = "https://api.trello.com/1"
@@ -346,6 +350,7 @@ class TelegramBotConnector(ApiConnector):
     name = "Telegram (Bot API)"
     transport = "bot_api"
     capabilities = ["send_message", "read_updates", "bot_info"]
+    actions = ["send_message", "read_updates"]
     missing = ["personal-account chats (use browser shell)"]
 
     def _url(self, method: str) -> str:

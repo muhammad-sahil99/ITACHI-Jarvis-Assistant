@@ -1,0 +1,90 @@
+using System.Text.RegularExpressions;
+using Jarvis.Core.Agents;
+using Jarvis.Core.Bridge;
+using Jarvis.Core.Memory;
+
+namespace Jarvis.Core.Tests;
+
+/// <summary>Checks the tool guide sent to the model against the real sidecar tool catalog.</summary>
+public class LlmAgentBrainTests
+{
+    private static AgentTurnContext ChefContext() => new(
+        new AgentProfile("Chef", AgentRoles.Chef, AgentRoster.InstructionsFor(AgentRoles.Chef)),
+        null, null, null, false,
+        Array.Empty<AgentMessage>(), Array.Empty<MemoryEntry>(), Array.Empty<ShortTermEntry>(), Array.Empty<string>());
+
+    private static BridgeClient StartSidecar(string home)
+    {
+        var options = new BridgeOptions
+        {
+            FileName = "python3",
+            Arguments = "-m jarvis_ai.sidecar",
+            WorkingDirectory = TestWorkspace.RepoRoot,
+            Environment = new Dictionary<string, string?>
+            {
+                ["PYTHONPATH"] = Path.Combine(TestWorkspace.RepoRoot, "python"),
+                ["JARVIS_HOME"] = home,
+                ["PYTHONDONTWRITEBYTECODE"] = "1",
+                ["PYTHONUNBUFFERED"] = "1",
+            },
+        };
+        return BridgeClient.Start(options);
+    }
+
+    private static HashSet<string> Catalog(BridgeClient bridge, System.Text.Json.JsonElement tools)
+    {
+        var allowed = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var group in new[] { "browser", "desktop", "memory" })
+            foreach (var item in tools.GetProperty(group).EnumerateArray())
+                allowed.Add(item.GetString()!);
+        foreach (var connector in tools.GetProperty("connectors").EnumerateObject())
+            foreach (var action in connector.Value.EnumerateArray())
+                allowed.Add(action.GetString()!);
+        return allowed;
+    }
+
+    [Fact]
+    public async Task Tool_guide_names_only_real_sidecar_tools()
+    {
+        string home = TestWorkspace.TempDir("tool-guide");
+        await using var bridge = StartSidecar(home);
+        await bridge.InitializeAsync();
+
+        var tools = await bridge.CallAsync("tools.list");
+        var allowed = Catalog(bridge, tools);
+        Assert.Contains("browser.open_tab", allowed);
+        Assert.Contains("desktop.focus", allowed);
+        Assert.Contains("connector.whatsapp.hang_up", allowed);
+
+        var messages = LlmAgentBrain.BuildMessages(ChefContext());
+        string guide = messages[0].Content;
+        var named = Regex.Matches(guide, @"\b(?:browser|desktop|memory)\.[a-z_]+|\bconnector\.[a-z_]+\.[a-z_]+")
+            .Select(m => m.Value).Distinct().OrderBy(n => n).ToList();
+
+        Assert.NotEmpty(named);
+        Assert.Contains("browser.open_tab", named);
+        Assert.Contains("desktop.focus", named);
+        Assert.Contains("connector.whatsapp.hang_up", named);
+        Assert.Contains("memory.remember", named);
+        // Names the old prompt used that never existed must not come back.
+        Assert.DoesNotContain("browser.snapshot", named);
+        Assert.DoesNotContain("browser.wait_for", named);
+        Assert.DoesNotContain("browser.find", named);
+        Assert.DoesNotContain("desktop.list_windows", named);
+        Assert.DoesNotContain("desktop.focus_window", named);
+        Assert.DoesNotContain("connector.whatsapp.search_chat", named);
+        Assert.DoesNotContain("connector.whatsapp.start_call", named);
+        Assert.DoesNotContain("connector.whatsapp.end_call", named);
+
+        var missing = named.Where(n => !allowed.Contains(n)).ToList();
+        Assert.True(missing.Count == 0, "The agent tool guide names tools that the sidecar does not provide: " + string.Join(", ", missing));
+
+        // Switch store and data version are reachable over the bridge.
+        var features = await bridge.CallAsync("features.get");
+        Assert.Equal(1, features.GetProperty("version").GetInt32());
+        Assert.False(features.GetProperty("features").GetProperty("B4").GetBoolean());
+        Assert.True(features.GetProperty("features").GetProperty("C1").GetBoolean());
+        var info = await bridge.CallAsync("system.info");
+        Assert.Equal(1, info.GetProperty("data_version").GetInt32());
+    }
+}

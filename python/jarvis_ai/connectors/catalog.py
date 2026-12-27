@@ -99,6 +99,10 @@ class ConnectorRegistry:
     def observe(self, connector_id: str) -> dict[str, Any]:
         return self.get(connector_id).observe()
 
+    def actions(self) -> dict[str, list[str]]:
+        """Real connector.<id>.<action> names for the agent tool catalogue."""
+        return {cid: list(getattr(conn, "actions", []) or []) for cid, conn in self._all.items()}
+
     def act(self, connector_id: str, action: str, args: dict[str, Any] | None = None) -> dict[str, Any]:
         return self.get(connector_id).act(action, args or {})
 

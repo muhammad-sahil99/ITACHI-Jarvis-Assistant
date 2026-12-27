@@ -244,6 +244,7 @@ class WhatsAppConnector(Connector):
     build_level = "beta"
     transport = "browser"
     capabilities = ["open_chat", "send_message", "read_chat", "make_voice_call", "answer_incoming_call", "decline_call", "hang_up", "manual_takeover"]
+    actions = ["open_chat", "read_chat", "send_message", "make_voice_call", "answer_call", "decline_call", "hang_up"]
     missing = ["official Business Cloud API adapter", "automatic two-way call audio route", "media send/download", "group management", "status/updates"]
 
     def __init__(self, automation, voice=None, emit=None, profile: str = "whatsapp", headless: bool = False):

@@ -51,6 +51,7 @@ class Connector:
     build_level = "planned"
     transport = "none"
     capabilities: list[str] = []
+    actions: list[str] = []  # real connector.<id>.<action> names accepted by act()
     missing: list[str] = []
 
     def __init__(self):

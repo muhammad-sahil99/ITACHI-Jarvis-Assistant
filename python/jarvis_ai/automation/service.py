@@ -12,6 +12,14 @@ from .geometry import GeometryError
 from .safety import InputPaused
 
 
+# The one list of browser and desktop operations. Dispatch and tools.list both use it.
+BROWSER_OPS = [
+    "open_tab", "navigate", "click", "double_click", "right_click", "dom_click", "type",
+    "select", "scroll", "press", "read", "diagnose", "verify", "parallel", "list_tabs", "close_tab",
+]
+DESKTOP_OPS = ["click", "double_click", "right_click", "move", "scroll", "press", "type", "focus", "screenshot", "observe"]
+
+
 class ActionError(RuntimeError):
     def __init__(self, code: str, message: str):
         super().__init__(message)
@@ -110,6 +118,8 @@ class AutomationService:
     def _browser_action(self, method: str, args: dict[str, Any]) -> dict[str, Any]:
         browser = self.browser(str(args.get("profile") or "default"), headless=bool(args.get("headless", False)))
         op = method.split(".", 1)[1]
+        if op not in BROWSER_OPS:
+            raise ActionError("unknown_action", f"Unknown browser action: {method}")
         if op == "open_tab":
             op, args = "open_tab", {k: args.get(k) for k in ("url", "tab_id") if args.get(k) is not None}
         elif op == "navigate":
@@ -150,8 +160,10 @@ class AutomationService:
 
     # ---------- desktop dispatch ----------
     def _desktop_action(self, method: str, args: dict[str, Any]) -> dict[str, Any]:
-        d = self.desktop()
         op = method.split(".", 1)[1]
+        if op not in DESKTOP_OPS:
+            raise ActionError("unknown_action", f"Unknown desktop action: {method}")
+        d = self.desktop()
         if op in ("click", "double_click", "right_click"):
             x, y = float(args.get("x", 500)), float(args.get("y", 500))
             res = d.click_grid(x, y, button="right" if op == "right_click" else "left", clicks=2 if op == "double_click" else 1)

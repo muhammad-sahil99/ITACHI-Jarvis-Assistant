@@ -11,12 +11,14 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__
-from .automation.service import ActionError, AutomationService, platform_summary
+from .automation.service import BROWSER_OPS, DESKTOP_OPS, ActionError, AutomationService, platform_summary
 from .bridge import BridgeError, BridgeServer
 from .config import ConfigStore, jarvis_home
 from .connectors.base import ConnectorError, ConnectorStatus
 from .connectors.catalog import ConnectorRegistry
 from .connectors.secrets import SecretStoreError
+from .features import FeatureError, FeatureStore
+from .migrations import DATA_VERSION, MigrationError, run_migrations
 from .providers import ProviderError, ProviderService
 from .voice import VoiceError, VoiceService
 
@@ -27,6 +29,15 @@ class Dispatcher:
     def __init__(self, home: Path | str | None = None, transport: Any = None, emit: Any = None):
         self.home = Path(home) if home is not None else jarvis_home()
         self.emit = emit or (lambda _n, _d: None)
+        # Bring user data up to date before any store reads it. A failed step keeps old data.
+        self.migration_state: dict[str, Any] = {"version": 0, "target": DATA_VERSION, "migrated": False, "steps": []}
+        self.migration_error = ""
+        try:
+            self.migration_state = run_migrations(self.home)
+        except MigrationError as exc:
+            self.migration_error = str(exc)
+            print(f"JARVIS data migration was not applied: {exc}", file=sys.stderr)
+        self._feature_store: FeatureStore | None = None
         self.store = ConfigStore(self.home)
         self.providers = ProviderService(self.store, transport=transport, emit=self.emit)
 
@@ -61,6 +72,9 @@ class Dispatcher:
             "connectors.take_over": lambda p: self.connectors.take_over(self._str(p, "connector_id")),
             "connectors.hand_back": lambda p: self.connectors.hand_back(self._str(p, "connector_id")),
             "voice.status": lambda p: self.voice.status(), "voice.speak": lambda p: self.voice.speak(self._str(p, "text"), p.get("out_path")),
+            "features.get": self.features_get, "features.set": self.features_set,
+            "tools.list": self.tools_list,
+            "migrations.status": lambda p: {"state": self.migration_state, "error": self.migration_error},
             "system.shutdown": self.shutdown,
         }
 
@@ -81,6 +95,8 @@ class Dispatcher:
             raise
         except ProviderError as exc:
             raise BridgeError(exc.code, exc.message, {"status": exc.status}) from exc
+        except MigrationError as exc:
+            raise BridgeError("migration", str(exc)) from exc
         except ConnectorError as exc:
             raise BridgeError(exc.code, exc.message, {"state": exc.state or "", "requires_user": bool(exc.requires_user)}) from exc
         except ActionError as exc:
@@ -89,6 +105,8 @@ class Dispatcher:
             raise BridgeError(exc.code, exc.message) from exc
         except SecretStoreError as exc:
             raise BridgeError("secret_store", str(exc)) from exc
+        except FeatureError as exc:
+            raise BridgeError("bad_request", str(exc)) from exc
         except (KeyError, TypeError, ValueError) as exc:
             raise BridgeError("bad_request", f"A parameter is missing or has the wrong type: {exc}") from exc
 
@@ -101,6 +119,7 @@ class Dispatcher:
             "version": __version__, "protocol": PROTOCOL_VERSION, "home": str(self.home),
             "python": platform.python_version(), "platform": platform.platform(),
             "automation": platform_summary(), "voice": self.voice.status(),
+            "data_version": self.migration_state.get("version", 0),
         }
 
     def providers_get(self, _p: dict[str, Any]) -> dict[str, Any]:
@@ -139,6 +158,30 @@ class Dispatcher:
 
     def automation_capabilities(self, _p: dict[str, Any]) -> dict[str, Any]:
         return platform_summary()
+
+    # ---------- switches and real tool names ----------
+    def _features(self) -> FeatureStore:
+        if self._feature_store is None:
+            self._feature_store = FeatureStore(self.home)
+        return self._feature_store
+
+    def features_get(self, _p: dict[str, Any]) -> dict[str, Any]:
+        return self._features().snapshot()
+
+    def features_set(self, p: dict[str, Any]) -> dict[str, Any]:
+        enabled = p.get("enabled")
+        if not isinstance(enabled, bool):
+            raise BridgeError("bad_request", "Parameter 'enabled' must be true or false.")
+        return self._features().snapshot() | {"features": self._features().set(self._str(p, "feature_id"), enabled)}
+
+    def tools_list(self, _p: dict[str, Any]) -> dict[str, Any]:
+        """Every action the agent may name, taken from the real dispatch tables."""
+        return {
+            "browser": [f"browser.{op}" for op in BROWSER_OPS],
+            "desktop": [f"desktop.{op}" for op in DESKTOP_OPS],
+            "connectors": {cid: [f"connector.{cid}.{action}" for action in actions] for cid, actions in self.connectors.actions().items()},
+            "memory": ["memory.remember", "memory.forget"],
+        }
 
     def shutdown(self, _p: dict[str, Any]) -> dict[str, Any]:
         try:
