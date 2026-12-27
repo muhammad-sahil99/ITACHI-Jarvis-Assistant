@@ -1,0 +1,344 @@
+# JARVIS — audit against the "upgrade my existing AI desktop assistant" prompt
+
+Date: 2026-12-27. This audit changed no source code. It answers the audit step only
+("Start now with the audit only. Change no code until I approve `AUDIT.md`.").
+
+## 1. How this audit was done
+
+- Read all 72 tracked files (`git ls-files`): C# Core, C# WinForms App, C# installer,
+  Python sidecar package, tests, docs, packaging script.
+- Re-created the toolchain in this Linux workspace: .NET SDK 10.0.405 was not on PATH,
+  so it was installed into `~/.dotnet` with the official `dotnet-install.sh`.
+- Ran the checks below. All passed.
+
+| Check | Command | Result |
+| --- | --- | --- |
+| Python syntax | `PYTHONPATH=python python3 -m compileall -q python/jarvis_ai` | exit 0 |
+| Python tests | `PYTHONPATH=python python3 -m unittest discover -s python/tests` | **44 tests, OK** (5.3 s) |
+| C# tests | `dotnet test tests/Jarvis.Core.Tests/Jarvis.Core.Tests.csproj` | **17 tests, passed**, 0 failed (2 s) |
+| WinForms cockpit build (cross-target, not run) | `dotnet build src/Jarvis.App/Jarvis.App.csproj -p:EnableWindowsTargeting=true` | Build succeeded, 0 warnings, 0 errors |
+| Installer compile check (C# 5, net48) | `dotnet build src/Jarvis.Setup/Jarvis.Setup.csproj` | Build succeeded, 0 warnings, 0 errors |
+
+Not available in this workspace: Windows desktop, Chromium/Playwright (`playwright` is
+not installed), any model provider key, any connector account, audio devices, code-signing
+certificate. See `BLOCKERS.md`.
+
+### What the existing tests actually prove
+
+Python (fake HTTP transport and fake automation driver; no real network, browser or Windows):
+
+- `test_providers.py` (10): multiple keys per provider, redaction, 0600 file mode; freellmapi
+  introspection with custom URL + path; https/localhost URL rule; 429 on key 1 → key 2, then
+  healthy key first; all keys cooled → `no_route` until the clock advances; header
+  `remaining=0` routes to the next provider with no manual limits; vision requirement skips a
+  text-only model; `no_provider` message; Anthropic/Gemini/OpenAI adapters; 400 is not retried
+  on another provider.
+- `test_connectors.py` (17): every WhatsApp state has a failure case; state classifier for
+  real-world states; blockers win over chat list; ring/accept/decline; connect → ready → send
+  verified; draft-only types without sending; QR needs the user and blocks AI; take-over
+  blocks AI and hand-back re-reads; rate limit blocks sends; incoming call pre-empts chat;
+  unconfirmed send is not success; layout change stops instead of guessing; Slack/Notion/
+  Linear/Trello create+verify against a fake service; Telegram Bot send is reported
+  unverifiable; errors do not include the token; catalogue has the 12 connectors with honest
+  levels; API credentials are stored protected and restored; WhatsApp registry flow.
+- `test_bridge.py` (3): real sidecar subprocess: ping + parallel requests + error isolation;
+  key add/remove through the bridge never returns the key; clean `no_provider` error and
+  shutdown.
+- `test_automation.py` (10): 0..1000 grid mapping inside one display; rejects out-of-range and
+  zero size; region/fit helpers; pointer drift measured from target; movement watch detects
+  take-over; curved pointer path ends on target; typing plan keeps combining marks and varies
+  delays; scroll plan; only http/https URLs allowed; API connector needs credentials.
+- `test_connectors.py` lines 1–260 exercise the WhatsApp connector through a fake
+  `AutomationService` (classifier, state machine, `CallManager`, send → verify).
+
+C# (xUnit; real Python sidecar for the bridge tests, scripted brain/gateway for the rest):
+
+- `HarnessTests.cs` (9): success only after read-back; executed-but-unconfirmed falls back to
+  a different method; failed methods are never repeated; denied approval executes nothing;
+  gateway exception in one method escalates to the next; WhatsApp send ladder switches to
+  Enter and skips it for drafts; fingerprint rules; approval broker waits for UI and refuses
+  when nobody listens; leases serialize on one resource and leave others free.
+- `MemoryActionTests.cs` (3): remember/recall/forget through the harness; secrets are refused
+  and never stored; unknown methods rejected without execution.
+- `AgentTeamTests.cs` (3): Chef answers quick requests and keeps the shared conversation;
+  Chef forms a team with a leader and aggregates verified results; failed methods escalate
+  once to a leader and the retry uses a new method.
+- `BridgeIntegrationTests.cs` (2): real sidecar — provider config round-trip without key
+  leakage, `no_provider` error, concurrent requests and clean error shapes.
+
+**Not proven by any test:** any live model call, any real WinForms screen, any real browser
+page, any real desktop input, any live connector, the installer, or voice output.
+
+## 2. Architecture (as built)
+
+```
+C# Jarvis.App  (WinForms, net10.0-windows, Jarvis.exe)
+  Program → AppRuntime.Start()
+    ├─ BridgeClient   ⇄  python -m jarvis_ai.sidecar   (newline JSON on stdin/stdout)
+    ├─ MemoryStore        SQLite  %LOCALAPPDATA%\Jarvis\memory\jarvis.db
+    ├─ ApprovalBroker     approval cards in MainForm; refuses if no UI listens
+    ├─ LeaseManager       one owner per resource name
+    ├─ TaskHarness         policy → execute → independent read-back → next method on failure
+    ├─ BridgeActionGateway  browser.*, desktop.*, connector.<id>.<action>, memory.*
+    ├─ LlmAgentBrain      builds a text prompt, asks ai.chat, parses one JSON AgentDecision
+    └─ AgentTeamSystem    Chef + Atlas, Pilot, Operator, Relay, Scribe, Verifier; teams
+  Views: Chat (CockpitCore HUD + composer), Agents, Teams, Connectors, Models, Usage, Activity
+  Ui/Theme.cs: colours, fonts, GlowButton, NavButton, CardPanel, CockpitCore, AgentRosterList
+
+C# Jarvis.Core (net10.0): Bridge, Providers, Actions, Memory, Agents (above)
+
+Python jarvis_ai (stdlib + optional Playwright)
+  sidecar.py   Dispatcher: ping, system.info, providers.*, ai.chat, automation.execute/verify,
+               connectors.*, voice.status/speak, system.shutdown
+  bridge.py    8-worker thread pool, id-only replies, event broadcasts
+  config.py    DEFAULT_PROVIDERS (freellmapi, gemini, anthropic, openai, openrouter, groq,
+               deepseek, mistral, xai, ollama), routing, atomic save, redaction
+  providers.py KeyPool, introspect, scored candidates, chat with fallback; 3 API adapters
+  quota.py     Usage/KeyHealth ledger, cooldown, observed headers, manual request/token limits
+  voice.py     OpenAI neural TTS file only; CallAudioRoute is an unavailable contract
+  automation/  browser.py + locator.js (Playwright, CDP isolated world), desktop_win.py
+               (Win32 ctypes), geometry.py, humanize.py, safety.py, service.py
+  connectors/  base.py (observe/act/verify/pause/take_over/hand_back), catalog.py, secrets.py
+               (DPAPI on Windows, 0600 file elsewhere), whatsapp.py (beta, browser),
+               http_api.py (Slack, Notion, Linear, Trello, Telegram Bot), browser_sites.py
+               (shells: telegram_personal, instagram, gmail, drive, calendar, outlook)
+
+C# Jarvis.Setup (C# 5, net48 check) — installer + uninstaller, payload.zip embedded
+windows/package.ps1 — builds Python embeddable + Playwright + Chromium + Jarvis.exe + installer
+```
+
+State lives in `%LOCALAPPDATA%\Jarvis`: `providers.json`, `quota_state.json`,
+`memory\jarvis.db`, `connector-secrets.json`, `browser-profiles\`, `logs\agents.jsonl`, `voice\`.
+The bridge protocol is version 1 and both sides check it.
+
+## 3. Status key
+
+- **DONE** — implemented in the repo and proven by passing tests here (fake services where a
+  live service is needed). Live-provider, GUI and Windows behaviour still needs the checks in
+  `BLOCKERS.md`.
+- **PARTIAL** — real code exists, but a clear part of the requirement is not built, or it
+  could not be proven here.
+- **MISSING** — no implementation found.
+- **BLOCKED** — the feature cannot be built or tested here at all.
+
+No requirement is fully BLOCKED; the Linux-only limits are listed in `BLOCKERS.md`.
+
+## 4. Feature status (all 67 IDs)
+
+### A. Core and control
+
+| ID | Status | Evidence and gap |
+| --- | --- | --- |
+| A1 | PARTIAL | `desktop_win.py`: SendInput click/move/scroll/press/type with 0..1000 grid, cursor pin, foreground-HWND check before and during typing. `browser.py` type: locates the field by accessible name, checks it is the focused editable, types with varied rhythm, reads the value back. Gap: never run on Windows; no continuous real-time stream; desktop typing checks the window, not the field. |
+| A2 | PARTIAL | No UI Automation (UIA) code anywhere. No vision: screenshots exist (`desktop.screenshot`, GDI) but no model call sends images (`ai.chat` takes text only). "No-vision" structured reading exists for the browser only (visible text, links, `diagnose` flags). |
+| A3 | PARTIAL | Can focus a window by title (`desktop.focus`), click/double-click/right-click, type, press keys, screenshot, observe the foreground window. Gap: no app launch, no window list, no dialog/menu handling. The agent prompt names `desktop.list_windows` and `desktop.focus_window`, which do not exist in the sidecar (see §5.1). |
+| A4 | MISSING | No shell/terminal action in the gateway or sidecar, no terminal panel, no persistent sessions or tabs. |
+| A5 | MISSING | No file actions (create, copy, move, rename, delete to Recycle Bin, read/edit by line range). |
+| A6 | MISSING | No local file search by name or content. |
+| A7 | MISSING | No Word/Excel/PowerPoint/Outlook/Access automation. (Outlook web only exists as a browser shell.) |
+| A8 | PARTIAL | Isolated persistent Playwright profile per site/session (`browser-profiles\<profile>`); connector `take_over` / `hand_back` stops AI input; pointer/foreground guards (`safety.py`). Gap: no worker Windows session or VM; desktop input acts in the session where JARVIS runs; no global instant stop. |
+
+### B. Browser (highest priority)
+
+| ID | Status | Evidence and gap |
+| --- | --- | --- |
+| B1 | PARTIAL | Per-tab `asyncio.Lock`, `tab_id` per tab, max 12 tabs, popups registered as tabs, `browser.parallel` with a concurrency cap. Gap: "one worker per tab" is not enforced (no tab lease); Chromium not installed here, so no live tab test. |
+| B2 | PARTIAL | Tabs: open, navigate, close, list. Profiles: one persistent Chromium profile per connector/profile name. Gap: no tab groups, windows/history/bookmarks/zoom; `accept_downloads=False` (no downloads); no uploads. |
+| B3 | PARTIAL | click (single/double/right, accessible-name target, stable-two-frames check, covered/visible check), dom_click fallback, type, select, scroll, press, read, verify, diagnose. Popups become tabs. Gap: no hover, no drag, no iframe traversal (root frame only), no shadow DOM piercing, no canvas-specific action, no file upload, no checkboxes via commit beyond click/select/type. |
+| B4 | MISSING | No table/list extraction, no CSV/XLSX output, no pagination follower. Page read returns text and up to 80 links. |
+| B5 | MISSING | No page watcher for price/stock/slot/message changes. |
+| B6 | PARTIAL | Accessible-name DOM targeting with target stability check, `browser.click → browser.dom_click → desktop.click` ladder, approval/ask-user when blocked. Gap: no API-first check, no saved skills, no session network capture, no vision. |
+| B7 | PARTIAL | Curved pointer path, hover/read/press/key timing, scroll flicks (`humanize.py`); no stealth or spoofing (explicit). Rate-limit only in WhatsApp states and provider quota. Gap: generic browser has no CAPTCHA detection and no site-specific pacing; the Ladder does not back off on HTTP 429 pages. |
+
+### C. Agents
+
+| ID | Status | Evidence and gap |
+| --- | --- | --- |
+| C1 | DONE | Chef is the only agent that receives `user.message` and the only one whose text reaches the user (`EmitUser`, `AskChefAsync` reply). `askUser` is in the decision schema. Tests: `Chef_answers_quick_requests_and_keeps_the_shared_conversation`. Real LLM reply quality is not tested (needs a key). |
+| C2 | PARTIAL | Named agents and roles; per-agent inbox, private memory `agent:<name>`, resource lease via `PlannedAction.Resource`; failure counters. Gap: no per-agent permissions or limits (tokens, time, actions); "ranks" are only Chef / team leader / worker. |
+| C3 | PARTIAL | Teams with a named leader (Chef cannot be leader), up to 6 working agents, task board (Pending/InProgress/Done/Blocked), parallel actor loops, delegation as async `task.assign`. Gap: tasks have no dependency edges; board order is not a schedule. Test: `Chef_forms_a_team_with_a_leader_and_aggregates_verified_results`. |
+| C4 | DONE | Unbounded `Channel<AgentEnvelope>` per actor; senders post and continue; messages wait for the current turn to finish. Test: team test + help escalation test. |
+| C5 | DONE | `InspectAgent`, `AskStatus` (live snapshot now + `status.query` message), Agents view; agents send `help.request` / `result` / `status.reply`. Tests: all three AgentTeamTests. |
+| C6 | PARTIAL | Present: researcher (`Atlas`), browser_pilot (`Pilot`), desktop_operator (`Operator`), comms (`Relay`), memory_keeper (`Scribe`), verifier, team_leader. Gap: no files or coding specialist; the researcher has no search tool (no web search/fetch action exists). |
+
+### D. Models and quota
+
+| ID | Status | Evidence and gap |
+| --- | --- | --- |
+| D1 | DONE | `config.py` defaults: freellmapi (managed quotas, OpenAI-compatible, `/models` path), Gemini, Anthropic Claude, OpenAI, OpenRouter, Groq, DeepSeek, Mistral, xAI, Ollama (local); custom provider via `providers.configure` with a new id + type. Tests: three adapters, freellmapi introspection, key split and routing. Live providers not called here. |
+| D2 | PARTIAL | Multiple keys per provider, with per-key health and cooldown, and header-observed remaining requests/tokens per key. Gap: manual limits exist only as `requests` and `tokens` per provider/model (no RPM/RPD/TPM split, not per key). Tests cover 429 fallback and header-zero routing. |
+| D3 | PARTIAL | Quota-aware candidate scoring, cooldowns (rate limit/quota/auth/server/network), retry with the same messages, `providers.fallback` events, model-wide cooldown for 404. Gap: no dedicated manager; voice is one fixed OpenAI TTS voice, no live voice model and no voice failover. |
+| D4 | PARTIAL | `routing.model_preferences` per purpose (+300 score), provider priority; per-call `model`/`provider_id` override. Gap: no automatic easy/hard difficulty routing; `LlmAgentBrain` uses one model for every role. |
+
+### E. Memory and skills
+
+| ID | Status | Evidence and gap |
+| --- | --- | --- |
+| E1 | PARTIAL | SQLite `short_term` + `long_term`, FTS5 where available, 128-dim hashed embedding, namespaces `shared`, `agent:<name>`, `team:<id>`, `remember/recall/forget`, secret refusal, top-6 recall into each prompt. Tests: `MemoryActionTests` (3). Gap: no separate episodic store (results are remembered as normal entries with tag `agent-result`); no user UI to view/edit/delete memory (only agent actions). |
+| E2 | MISSING | No skill recording or model-free replay. |
+| E3 | MISSING | No teach-by-demonstration capture. |
+| E4 | MISSING | Failure handling is in-action only (fingerprint no-repeat within one action, `FailedAttempts` counter). No stored failure → fix knowledge. |
+| E5 | MISSING | No plugin authoring, sandbox test or install/rollback. |
+| E6 | MISSING | No plugin SDK, no MCP client/server, no local authenticated API. |
+
+### F. Voice and interface
+
+| ID | Status | Evidence and gap |
+| --- | --- | --- |
+| F1 | PARTIAL | `voice.py` → OpenAI `gpt-4o-mini-tts` neural speech to an mp3 file, refuses to fall back to SAPI. Bridge route `voice.speak` exists. Gap: the app never calls it (no playback, no voice button); no microphone/STT, no streaming, no interruption, not voice-by-default; voice status is shown nowhere except `providers.get`. |
+| F2 | PARTIAL | `CockpitCore` HUD (rings, 60 ticks, arcs, 3 orbiting nodes, core gradient) reacts to idle/busy; agent roster; activity log. Gap: no thousands-of-particles sphere, no morphing, no voice reaction, no wires to side panels, no terminal panel, no sound effects. |
+| F3 | MISSING | No AI-opened holographic/3D explanation windows. |
+| F4 | PARTIAL | Provider, connector, usage, team and agent views exist; approval strip asks the user before `send/call/delete/spend/publish`. Gap: all views are opened by the user from the left rail, not by the AI; no permissions screen, no sandbox manager (Docker Desktop, WSL); no separate security check for permission changes beyond action approval. |
+
+### G. Connections
+
+| ID | Status | Evidence and gap |
+| --- | --- | --- |
+| G1 | PARTIAL | Browser shells (open/read/click/type/takeover) for Gmail, Google Drive, Google Calendar, Outlook web. Gap: no domain actions (read inbox, send, upload, events); Docs, Sheets, OneDrive, Dropbox absent. |
+| G2 | PARTIAL | Slack API (auth.test, conversations list/history, postMessage, read-back verify) and Telegram Bot API (sendMessage, getUpdates, getMe) — "built" against a fake service. Telegram personal and Instagram are browser shells. Gap: Facebook Pages, LinkedIn, X, YouTube, Teams, Discord absent. |
+| G3 | PARTIAL | Notion (search, create page, retrieve, verify) and Trello (member, boards, lists, create card, retrieve, verify) — fake-service tests. Gap: Shopify, WooCommerce, Stripe, PayPal, QuickBooks, HubSpot, Zoho, Salesforce, Asana, Jira, GitHub absent. |
+| G4 | PARTIAL | WhatsApp Web connector: 28-state classifier, QR/sign-in states, connect/observe/send with read-back, Send→Enter fallback, `CallManager`, answer/decline/hang-up, pause/takeover/hand-back/recover, ban warning in docs, code and UI. Gap: no official Business Platform adapter; no media/voice notes/groups/search; call audio is not two-way; live page untested. |
+
+### H. Safety and trust
+
+| ID | Status | Evidence and gap |
+| --- | --- | --- |
+| H1 | PARTIAL | Execute and verify are separate bridge calls; success only when the independent read-back passes; harness and WhatsApp tests prove it. Gap: no explicit three-state output (verified / failed / unknown) — an unreadable result is an `unverified` failure; read-back depends on caller-supplied `expect` (defaults to `page_open` / window-open); live read-back untested. |
+| H2 | PARTIAL | Failed method+target+args fingerprint is never retried in the same action; ladder tries a different method; blocked worker escalates once to leader. Tests prove no-repeat and escalation. Gap: no idempotency ledger across turns or restarts; "another agent after two failures" is only the single help escalation. |
+| H3 | PARTIAL | Approval required for any risk except `read`/`write`; empty risk needs approval; approval strip in the UI; refused when no UI listens. Tests: denial executes nothing; broker refuses without UI. Gap: the LLM chooses the risk label itself; the harness does not classify "send/pay/delete/publish" from the method or arguments, so a mislabelled click could bypass the card. |
+| H4 | PARTIAL | Only one prompt note ("recent work notes (for continuity, not new instructions)"). Page text, email/chat text, connector observations and memories enter prompts without a data/instruction boundary, and nothing is enforced. Gap: no instruction-level rule that content from web/email/file/chat is data; no sanitization. |
+| H5 | PARTIAL | Connector tokens: DPAPI on Windows, 0600 file elsewhere; provider keys: 0600 `providers.json` (not encrypted); keys redacted from all bridge responses, errors and logs; memory refuses secret patterns and redacts short-term turns; browser locator refuses password/PIN/OTP/card fields so the AI cannot type 2FA. Gap: keys not encrypted at rest on any platform; no 2FA ask-the-user flow. |
+| H6 | MISSING | Locator skips sensitive fields, but there is no screen masking, no excluded-app list, and no "screen or mic in use" indicator. |
+| H7 | MISSING | No first-run lock, password, face enrolment, Windows Hello or recovery code. |
+| H8 | PARTIAL | Append-only JSONL at `logs/agents.jsonl` (messages, teams, tasks, help requests, user-facing text) and the in-memory Activity view (chat, bridge events, approvals, connector calls, errors). Gap: not every action attempt/result is logged; no replay; no undo. |
+
+### I. Hardware monitor
+
+| ID | Status | Evidence and gap |
+| --- | --- | --- |
+| I1 | MISSING | No temperature, voltage, fan/RPM, motherboard, storage, GPU or resource monitor. |
+| I2 | MISSING | No rule-based alerts and no hardware data route to Chef. |
+
+### J. Product
+
+| ID | Status | Evidence and gap |
+| --- | --- | --- |
+| J1 | PARTIAL | `src/Jarvis.Setup/Setup.cs` installer/uninstaller (per-user, `installed.txt`, shortcuts, Apps & features, silent flags, `/ALL`), `windows/package.ps1` (embedded Python, Playwright, Chromium, self-contained `Jarvis.exe`), C# 5 compile check passes. Gap: never built or run on Windows; no auto-update or rollback code. |
+| J2 | MISSING | No code signing; README says the installer is unsigned. |
+| J3 | MISSING | No SaaS backend (accounts, licences, billing, sync). Local-first only. |
+| J4 | MISSING | No privacy policy, usage terms or consent screens (`NOTICE.md` is third-party attribution only). |
+| J5 | MISSING | No task checkpoint store or resume-from-last-verified-step. WhatsApp messages mention a checkpoint but none is stored. |
+| J6 | MISSING | No benchmark harness or completion-rate measurement. |
+
+### K. New features
+
+| ID | Status | Evidence and gap |
+| --- | --- | --- |
+| K1 | MISSING | No command palette, no global hotkey. |
+| K2 | PARTIAL | Live agent roster on every screen; Agents and Teams views; connector pause/take-over/hand-back. Gap: browser tabs are not shown (only `browser.list_tabs` over the bridge); no pause/take-over of an agent or a browser tab. |
+| K3 | MISSING | No dry-run plan with sites, risks and estimated model calls; only single-action approval cards. |
+| K4 | MISSING | No scheduler and no event triggers. |
+| K5 | MISSING | No daily briefing or end-of-day report. |
+| K6 | MISSING | No unified inbox or draft-reply approval flow. |
+| K7 | MISSING | No leads/follow-ups/quotes/invoices/order tracking. |
+| K8 | MISSING | No PDF/scan reading, extraction or form filling. |
+| K9 | MISSING | No meeting notes or action items. |
+| K10 | MISSING | No phone companion. |
+| K11 | PARTIAL | Connector state/last error is shown, WhatsApp `recover` reopens a crashed tab once, `system.info` reports automation status. Gap: no self-health scan of connectors/skills and no proposed fixes. |
+| K12 | PARTIAL | Usage view: per provider/key/model requests, failed requests, tokens, cost, remaining, cooldown. Gap: no success rate, no time per task, no per-task token/cost grouping. |
+
+### Totals
+
+| Status | Count |
+| --- | --- |
+| DONE | 4 (C1, C4, C5, D1) |
+| PARTIAL | 33 |
+| MISSING | 30 |
+| BLOCKED | 0 |
+
+## 5. Findings from reading the code (not feature rows, but they affect the plan)
+
+1. **The tool guide given to the LLM does not match the real bridge methods.**
+   `src/Jarvis.Core/Agents/LlmAgentBrain.cs` lines 124–128 tell agents to use
+   `browser.snapshot`, `browser.wait_for`, `browser.find`, `desktop.list_windows`,
+   `desktop.focus_window`, WhatsApp `search_chat`, `start_call`, `end_call`, and Notion
+   `create_page {parent_id, title, content}`. None of those exist:
+   - `automation/service.py` browser ops: open_tab, navigate, click, double_click, right_click,
+     dom_click, type, select, scroll, press, read, diagnose, verify, parallel, list_tabs, close_tab.
+   - `automation/service.py` desktop ops: click, double_click, right_click, move, scroll, press,
+     type, focus (title_contains), screenshot, observe.
+   - `connectors/whatsapp.py` actions: open_chat, read_chat, send_message, make_voice_call,
+     answer_call, decline_call, hang_up.
+   - `connectors/http_api.py` Notion create_page takes `database_id` + `title`.
+   With a real model, every one of those calls fails with `Unknown action method` or
+   `unsupported`, and the ladder has no variant for them. This is the first thing to fix:
+   any real-LLM run depends on it. The test brains are scripted, so tests do not catch it.
+2. **No feature switches and no migration layer.** Nothing in the code reads a feature-flag
+   config. User data is handled by `normalize_config` (unknown providers kept, keys cleaned)
+   and `CREATE TABLE IF NOT EXISTS`; there is no versioned migration. Rule 4 ("switches",
+   "migrate user data safely") needs a small config store first.
+3. **Agents talk to models as text JSON, not a tool-calling API.** One parse attempt plus one
+   repair prompt; a second failure throws. No streaming. This is simple and testable, but it
+   is also why the prompt's tool list is the only contract the model sees.
+4. **Approval is label-based.** See H3. A method/args classifier for `send/pay/delete/publish`
+   is needed to make H3 real.
+5. **The sidecar loads all connectors at startup** (`ConnectorRegistry.__init__`), including
+   the WhatsApp connector and six browser shells. Playwright is imported lazily and the
+   Windows driver is created lazily, so startup cost is small; but "unused modules must not
+   load" is not literally met for the connector objects.
+6. **Voice is a dead-end route today.** `voice.speak` writes an mp3 under `JARVIS_HOME\voice`
+   and nothing plays it. `call_audio_ready` is always false (test asserts it).
+7. **`browser.parallel` cannot be auto-verified** (the gateway refuses to verify it). Agents
+   therefore work one verified action per tab; B1 "many tabs at once" has the plumbing but no
+   verified parallel story.
+8. **`provider_id`/`model` override is per chat request only**; the app has no model selector
+   and `LlmAgentBrain` is created once with no model.
+9. **`providers.json` stores keys in plain text** (0600). Only connector tokens use DPAPI.
+
+## 6. Proposed order of work (for your approval)
+
+The prompt's order is: Audit → H1–H5 → B → A → E → C and D → G → F → I → J → K. After the
+audit I suggest one addition before H1 and two dependency notes:
+
+0. **Phase 0 (small, no new user features):** fix the tool-catalogue mismatch (§5.1); add a
+   `features.json` switch store and a schema/migration version for user data; add "backup +
+   commit before each group" as the working routine. This unblocks every later group and
+   follows rule 4. (One feature group at a time; I stop and show results after each.)
+1. **H1–H5:** tri-state verification result; idempotency ledger (persisted) + classifier-based
+   approval; untrusted-content boundary for page/email/chat/memory text; encrypted vault for
+   both provider keys and connector tokens; structured 2FA ask-user flow. These are the trust
+   base for B, A and G.
+2. **B (browser):** B1 tab leases and per-tab workers; B3 hover/drag/iframe/shadow DOM/upload
+   plus a tool guide that matches; B4 table extraction + pagination; B5 watcher; B6 targeting
+   order (API → saved skill → DOM → network → vision → input → ask); B7 site pacing and
+   CAPTCHA-as-question. Needs Playwright installed here for dev tests; live sites still need
+   your accounts.
+3. **A (core/control):** A2 UIA tree reader + structured "no-vision" mode + vision input via
+   image-capable models (the provider `needs.vision` filter already exists); A4 terminal
+   sessions; A5/A6 file tools (Recycle Bin via Shell API); A7 Office adapters; A1 precision
+   typing; A8 worker session/take-over/stop. A8 is the prerequisite for "work without
+   disturbing the user"; on one desktop, background control is only safe for the isolated
+   browser profile.
+4. **E (memory/skills):** E1 memory view/edit/delete + episodic store; E2/E3 record-and-replay
+   skills; E4 failure/fix knowledge; E5/E6 plugin SDK, sandbox install/rollback, MCP, local
+   authenticated API.
+5. **C and D:** C2 permissions/limits/ranks; C3 task dependencies; C6 files + coding
+   specialists and a research search tool; D2 per-key RPM/RPD/TPM; D3 quota manager including
+   voice failover; D4 small/strong model routing.
+6. **G (connections):** G4 official WhatsApp Business Platform adapter first; then API
+   adapters for Gmail/Drive/Calendar/Outlook/Docs/Sheets/OneDrive/Dropbox, the rest of G2 and
+   G3, one-time connect each. Official APIs first.
+7. **F (voice/UI):** F1 microphone + streaming STT + streaming neural TTS + playback +
+   interruption + voice-by-default (and wire the existing `voice.speak`); F2 particle-sphere
+   HUD, wires, terminal panel, sound; F3 holo windows; F4 AI-controlled Control Center with
+   click-to-widen rules.
+8. **I (hardware):** plain-code sensor reader and rule alerts to Chef.
+9. **J (product):** J1 installer end-to-end + auto-update with rollback; J2 signing; J3 optional
+   SaaS; J4 policy/terms/consent; J5 checkpoints/resume; J6 benchmark (≥70% verified goal).
+10. **K (new features):** K1 palette/hotkey; K2 Mission Control; K3 dry run; K4 scheduler and
+    triggers; K5 briefings; K6 unified inbox; K7 business pack; K8 documents; K9 meetings;
+    K10 phone companion; K11 self-health; K12 usage dashboard. K3–K7 depend on G connectors;
+    K2 depends on B1/A8; K11 depends on H1/H8.
+
+I will wait for your approval of this audit before changing code. Tell me if you want the
+same order or a different one, and which feature group to start with.
