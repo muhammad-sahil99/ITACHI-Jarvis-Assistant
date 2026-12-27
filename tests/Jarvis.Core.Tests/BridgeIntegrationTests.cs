@@ -63,9 +63,17 @@ public class BridgeIntegrationTests
         string rawText = raw.GetRawText();
         Assert.DoesNotContain(secret, rawText);
         Assert.DoesNotContain("second-free-key-for-bridge-test", rawText);
+        // H5: provider keys live in the encrypted vault, not in providers.json, and never come back to C#.
         string fileText = File.ReadAllText(Path.Combine(home, "providers.json"));
-        Assert.Contains(secret, fileText); // owned by the sidecar store, never sent back to C#
+        Assert.DoesNotContain(secret, fileText);
+        Assert.Contains("vault_ref", fileText);
+        Assert.True(File.Exists(Path.Combine(home, "vault.json")));
+        string vaultText = File.ReadAllText(Path.Combine(home, "vault.json"));
+        Assert.DoesNotContain(secret, vaultText);
         Assert.DoesNotContain(secret, JsonSerializer.Serialize(after, BridgeClient.Json));
+        var vaultStatus = await bridge.CallAsync("vault.status");
+        Assert.True(vaultStatus.GetProperty("enabled").GetBoolean());
+        Assert.Equal(2, vaultStatus.GetProperty("entries").GetInt32());
 
         // No provider has models configured here, so chat fails cleanly before any network call.
         var error = await Assert.ThrowsAsync<BridgeException>(() => bridge.CallAsync("ai.chat", new { messages = new[] { new { role = "user", content = "hello" } } }, TimeSpan.FromSeconds(20)));

@@ -83,7 +83,7 @@ class MigrationTests(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_empty_home_migrates_once(self):
-        self.assertEqual(DATA_VERSION, 1)
+        self.assertEqual(DATA_VERSION, 2)
         first = run_migrations(self.home)
         self.assertTrue(first["migrated"])
         self.assertEqual(first["version"], DATA_VERSION)
@@ -118,12 +118,20 @@ class MigrationTests(unittest.TestCase):
         self.assertTrue(result["migrated"])
         backup_name = result["steps"][0]["backup"]
         self.assertTrue(backup_name)
-        backup = self.home / "backups" / backup_name / "providers.json"
-        self.assertEqual(backup.read_text(encoding="utf-8"), original)  # exact copy of user data
+        backup_dir = self.home / "backups" / backup_name
+        self.assertTrue(backup_dir.is_dir())
+        # H5 is on: the backup exists during the step, then secret-bearing copies are scrubbed.
+        self.assertFalse((backup_dir / "providers.json").exists())
+        for path in (self.home / "backups").rglob("*"):
+            if path.is_file():
+                self.assertNotIn("plain-key-value-123456", path.read_text(encoding="utf-8", errors="ignore"))
         clean = json.loads(providers.read_text(encoding="utf-8"))
         free = next(p for p in clean["providers"] if p["id"] == "freellmapi")
         self.assertIsInstance(free["keys"][0], dict)
-        self.assertEqual(free["keys"][0]["value"], "plain-key-value-123456")
+        # H5 is on by default: migration v2 moves the key into the vault; the file keeps a reference.
+        self.assertNotIn("value", free["keys"][0])
+        self.assertIn("vault_ref", free["keys"][0])
+        self.assertNotIn("plain-key-value-123456", providers.read_text(encoding="utf-8"))
         self.assertIn("my_local", [p["id"] for p in clean["providers"]])  # unknown providers kept
         self.assertIn("gemini", [p["id"] for p in clean["providers"]])
         # A second run changes nothing and writes no new backup folder.

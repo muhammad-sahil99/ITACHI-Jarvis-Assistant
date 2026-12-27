@@ -17,8 +17,8 @@ from typing import Any, Callable
 from .config import ConfigStore, normalize_config
 from .features import FeatureStore
 
-DATA_VERSION = 1
-BACKUP_FILES = ("providers.json", "quota_state.json", "connector-secrets.json", "features.json")
+DATA_VERSION = 2
+BACKUP_FILES = ("providers.json", "quota_state.json", "connector-secrets.json", "features.json", "vault.json", "vault.key")
 
 
 class MigrationError(RuntimeError):
@@ -110,8 +110,22 @@ def _migrate_to_v1(home: Path) -> None:
         ConfigStore(home).save(clean)
 
 
+def _migrate_to_v2(home: Path) -> None:
+    """Move provider keys and connector tokens into the encrypted vault (feature H5).
+
+    When the H5 switch is off, the files stay as they are. Turning H5 on later
+    runs this same move at sidecar start or on the features.set call.
+    """
+    if not FeatureStore(home).is_enabled("H5"):
+        return
+    from .vault import encrypt_existing_secrets
+
+    encrypt_existing_secrets(home)
+
+
 MIGRATIONS: list[tuple[int, str, Callable[[Path], None]]] = [
     (1, "baseline: add feature switches and normalize providers.json", _migrate_to_v1),
+    (2, "encrypted vault for provider keys and connector tokens (H5)", _migrate_to_v2),
 ]
 
 
@@ -141,4 +155,8 @@ def run_migrations(home: Path | str) -> dict[str, Any]:
         _write_state(state_path, state)
         result.update({"version": current, "migrated": True})
         result["steps"].append(done)
+    if result["steps"] and FeatureStore(home).is_enabled("H5"):
+        from .vault import scrub_backups
+
+        scrub_backups(home)
     return result

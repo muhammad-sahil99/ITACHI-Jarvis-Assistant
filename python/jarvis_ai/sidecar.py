@@ -20,6 +20,7 @@ from .connectors.secrets import SecretStoreError
 from .features import FeatureError, FeatureStore
 from .migrations import DATA_VERSION, MigrationError, run_migrations
 from .providers import ProviderError, ProviderService
+from .vault import Vault, VaultError, encrypt_existing_secrets
 from .voice import VoiceError, VoiceService
 
 PROTOCOL_VERSION = 1
@@ -37,8 +38,16 @@ class Dispatcher:
         except MigrationError as exc:
             self.migration_error = str(exc)
             print(f"JARVIS data migration was not applied: {exc}", file=sys.stderr)
-        self._feature_store: FeatureStore | None = None
-        self.store = ConfigStore(self.home)
+        self._feature_store: FeatureStore | None = self._make_feature_store()
+        # H5: one encrypted vault for provider keys and connector tokens.
+        self.vault = Vault(self.home)
+        self.vault_error = ""
+        if self._features().is_enabled("H5"):
+            try:
+                encrypt_existing_secrets(self.home, self.vault)
+            except VaultError as exc:
+                self.vault_error = str(exc)
+        self.store = ConfigStore(self.home, vault=self.vault, encrypt_keys=lambda: self._features().is_enabled("H5"))
         self.providers = ProviderService(self.store, transport=transport, emit=self.emit)
 
         def openai_key() -> str | None:
@@ -49,7 +58,10 @@ class Dispatcher:
 
         self.automation = AutomationService(self.home, emit=self.emit)
         self.voice = VoiceService(openai_key, self.home, transport=transport)
-        self.connectors = ConnectorRegistry(self.automation, self.voice, self.home, emit=self.emit, transport=transport)
+        self.connectors = ConnectorRegistry(
+            self.automation, self.voice, self.home, emit=self.emit, transport=transport,
+            vault=self.vault, use_vault=lambda: self._features().is_enabled("H5"),
+        )
         self.started_at = time.time()
         self._routes = {
             "ping": self.ping, "system.info": self.info,
@@ -58,6 +70,7 @@ class Dispatcher:
             "providers.introspect": self.providers_introspect, "providers.quota": self.providers_quota,
             "providers.chat": self.providers_chat, "ai.chat": self.providers_chat,
             "automation.execute": self.automation_execute, "automation.verify": self.automation_verify,
+            "automation.two_factor": self.automation_two_factor,
             "automation.capabilities": self.automation_capabilities,
             "connectors.list": lambda p: self.connectors.list(),
             "connectors.status": lambda p: self.connectors.status(self._str(p, "connector_id")),
@@ -73,6 +86,7 @@ class Dispatcher:
             "connectors.hand_back": lambda p: self.connectors.hand_back(self._str(p, "connector_id")),
             "voice.status": lambda p: self.voice.status(), "voice.speak": lambda p: self.voice.speak(self._str(p, "text"), p.get("out_path")),
             "features.get": self.features_get, "features.set": self.features_set,
+            "vault.status": self.vault_status,
             "tools.list": self.tools_list,
             "migrations.status": lambda p: {"state": self.migration_state, "error": self.migration_error},
             "system.shutdown": self.shutdown,
@@ -107,6 +121,8 @@ class Dispatcher:
             raise BridgeError("secret_store", str(exc)) from exc
         except FeatureError as exc:
             raise BridgeError("bad_request", str(exc)) from exc
+        except VaultError as exc:
+            raise BridgeError("vault_error", str(exc)) from exc
         except (KeyError, TypeError, ValueError) as exc:
             raise BridgeError("bad_request", f"A parameter is missing or has the wrong type: {exc}") from exc
 
@@ -159,7 +175,16 @@ class Dispatcher:
     def automation_capabilities(self, _p: dict[str, Any]) -> dict[str, Any]:
         return platform_summary()
 
+    def automation_two_factor(self, p: dict[str, Any]) -> dict[str, Any]:
+        """Enter a one-time code the user gave directly. Never a model tool."""
+        if not self._features().is_enabled("H5"):
+            raise BridgeError("feature_disabled", "The H5 two-factor flow is switched off.")
+        return self.automation.submit_two_factor(p)
+
     # ---------- switches and real tool names ----------
+    def _make_feature_store(self) -> FeatureStore | None:
+        return None
+
     def _features(self) -> FeatureStore:
         if self._feature_store is None:
             self._feature_store = FeatureStore(self.home)
@@ -172,7 +197,19 @@ class Dispatcher:
         enabled = p.get("enabled")
         if not isinstance(enabled, bool):
             raise BridgeError("bad_request", "Parameter 'enabled' must be true or false.")
-        return self._features().snapshot() | {"features": self._features().set(self._str(p, "feature_id"), enabled)}
+        fid = self._str(p, "feature_id")
+        features = self._features().set(fid, enabled)
+        if fid.strip().upper() == "H5" and enabled:
+            # Move any remaining plaintext secrets into the vault now.
+            encrypt_existing_secrets(self.home, self.vault)
+        return self._features().snapshot() | {"features": features}
+
+    def vault_status(self, _p: dict[str, Any]) -> dict[str, Any]:
+        """Vault state only; never returns a secret value."""
+        status = self.vault.status()
+        status["enabled"] = self._features().is_enabled("H5")
+        status["error"] = status.get("error") or self.vault_error or getattr(self.store, "last_vault_error", "")
+        return status
 
     def tools_list(self, _p: dict[str, Any]) -> dict[str, Any]:
         """Every action the agent may name, taken from the real dispatch tables."""

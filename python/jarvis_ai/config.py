@@ -220,35 +220,99 @@ def normalize_config(raw: dict[str, Any] | None) -> dict[str, Any]:
         for k in p.get("keys", []):
             if isinstance(k, str):
                 k = {"id": uuid.uuid4().hex[:8], "value": k, "label": ""}
-            if not isinstance(k, dict) or not k.get("value"):
+            if not isinstance(k, dict):
+                continue
+            value = k.get("value")
+            ref = k.get("vault_ref")
+            if not value and not ref:
                 continue
             key_id = str(k.get("id") or uuid.uuid4().hex[:8])
             if key_id in seen:
                 key_id = uuid.uuid4().hex[:8]
             seen.add(key_id)
-            clean_keys.append({"id": key_id, "value": str(k["value"]), "label": str(k.get("label", ""))})
+            entry: dict[str, Any] = {"id": key_id, "label": str(k.get("label", ""))}
+            if value:
+                entry["value"] = str(value)
+            if ref:
+                entry["vault_ref"] = str(ref)
+            if k.get("hint"):
+                entry["hint"] = str(k.get("hint"))
+            clean_keys.append(entry)
         p["keys"] = clean_keys
     return out
 
 
 class ConfigStore:
-    def __init__(self, home: Path | str | None = None):
+    def __init__(self, home: Path | str | None = None, vault: Any = None, encrypt_keys: Any = None):
         self.home = Path(home) if home is not None else jarvis_home()
         self.path = self.home / "providers.json"
+        # H5 vault is optional. When given, key values live in the vault and the
+        # file keeps only id, label, hint and vault_ref. encrypt_keys may be a
+        # bool or a callable (feature switch), so the switch can change at runtime.
+        self.vault = vault
+        self.encrypt_keys = encrypt_keys if encrypt_keys is not None else (vault is not None)
+        self.last_vault_error = ""
+
+    def _encrypting(self) -> bool:
+        if self.vault is None:
+            return False
+        flag = self.encrypt_keys() if callable(self.encrypt_keys) else self.encrypt_keys
+        return bool(flag)
 
     def load(self) -> dict[str, Any]:
         if not self.path.exists():
             return default_config()
         raw = json.loads(self.path.read_text(encoding="utf-8"))
-        return normalize_config(raw)
+        cfg = normalize_config(raw)
+        if self.vault is not None:
+            for p in cfg["providers"]:
+                resolved = []
+                for k in p["keys"]:
+                    value = str(k.get("value") or "")
+                    ref = k.get("vault_ref")
+                    if not value and ref:
+                        try:
+                            value = self.vault.get(str(ref)) or ""
+                        except Exception as exc:  # vault damaged: keep running, report honestly
+                            self.last_vault_error = str(exc)
+                            value = ""
+                    if value:
+                        resolved.append({"id": k["id"], "value": value, "label": k.get("label", "")})
+                p["keys"] = resolved
+        return cfg
 
     def save(self, config: dict[str, Any]) -> dict[str, Any]:
-        clean = normalize_config(config)
+        runtime = normalize_config(config)
+        disk = copy.deepcopy(runtime)
+        if self.vault is not None:
+            encrypt = self._encrypting()
+            for p in disk["providers"]:
+                stored = []
+                for k in p["keys"]:
+                    value = str(k.get("value") or "")
+                    ref = k.get("vault_ref")
+                    entry: dict[str, Any] = {"id": k["id"], "label": k.get("label", "")}
+                    if encrypt and value:
+                        ref = f"provider:{p['id']}:{k['id']}"
+                        self.vault.set(ref, value)
+                        entry["vault_ref"] = ref
+                        entry["hint"] = key_hint(value)
+                    elif ref:
+                        entry["vault_ref"] = ref
+                        entry["hint"] = k.get("hint") or (key_hint(value) if value else "")
+                        if not encrypt and value:
+                            entry["value"] = value
+                    elif value:
+                        entry["value"] = value
+                    else:
+                        continue
+                    stored.append(entry)
+                p["keys"] = stored
         self.home.mkdir(parents=True, exist_ok=True)
         fd, tmp = tempfile.mkstemp(prefix="providers-", suffix=".json", dir=str(self.home))
         try:
             with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                json.dump(clean, handle, indent=2)
+                json.dump(disk, handle, indent=2)
             try:
                 os.chmod(tmp, 0o600)
             except OSError:
@@ -257,7 +321,11 @@ class ConfigStore:
         finally:
             if os.path.exists(tmp):
                 os.unlink(tmp)
-        return clean
+        return runtime
+
+    def delete_key_secret(self, provider_id: str, key_id: str) -> None:
+        if self.vault is not None:
+            self.vault.delete(f"provider:{provider_id}:{key_id}")
 
 
 def key_hint(value: str) -> str:
@@ -271,7 +339,8 @@ def redact(config: dict[str, Any]) -> dict[str, Any]:
     for p in out.get("providers", []):
         keys = []
         for k in p.get("keys", []):
-            keys.append({"id": k["id"], "label": k.get("label", ""), "hint": key_hint(k["value"])})
+            hint = key_hint(k["value"]) if k.get("value") else str(k.get("hint") or "")
+            keys.append({"id": k["id"], "label": k.get("label", ""), "hint": hint})
         p["keys"] = keys
         p.pop("api_key", None)
     return out

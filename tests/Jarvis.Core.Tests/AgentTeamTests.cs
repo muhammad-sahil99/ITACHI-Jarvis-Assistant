@@ -234,6 +234,7 @@ public class AgentTeamTests
         var harness = new TaskHarness(gateway, new AutoApprovePolicy());
         int helpRequests = 0;
         int mayaResults = 0;
+        string helpTried = "";
 
         var brain = new RouterBrain()
             .On("Chef", ctx =>
@@ -258,6 +259,8 @@ public class AgentTeamTests
                 if (ctx.Inbox.Any(m => m.Kind == "help.request"))
                 {
                     Interlocked.Increment(ref helpRequests);
+                    var helpMessage = ctx.Inbox.First(m => m.Kind == "help.request");
+                    helpTried = helpMessage.Payload.TryGetProperty("tried", out var triedEl) ? triedEl.GetRawText() : "";
                     return new AgentDecision
                     {
                         Say = "Leo is stuck after three failed methods. Telling him to press Enter instead.",
@@ -300,6 +303,10 @@ public class AgentTeamTests
         Assert.Equal("Recovered: Sent with Enter after coaching. Sent after help by pressing Enter.", final);
         Assert.Equal(1, helpRequests);
         Assert.Equal(1, mayaResults);
+        // H2: the help request tells the other agent which failed fingerprints were already tried.
+        Assert.Contains("browser.click", helpTried);
+        Assert.Contains("browser.dom_click", helpTried);
+        Assert.Contains("desktop.click", helpTried);
 
         // Exactly one attempt per distinct method; the failed click methods were never called again.
         Assert.Equal(new[] { "browser.click", "browser.dom_click", "desktop.click", "browser.press" }, gateway.Executed.ToArray());

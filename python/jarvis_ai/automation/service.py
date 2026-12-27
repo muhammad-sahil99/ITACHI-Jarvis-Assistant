@@ -72,13 +72,21 @@ class AutomationService:
         except GeometryError as exc:
             raise ActionError("bad_geometry", str(exc)) from exc
 
+    @staticmethod
+    def _state(verified: bool, unknown: bool = False) -> str:
+        """H1 three-state result: verified, failed or unknown."""
+        if verified:
+            return "verified"
+        return "unknown" if unknown else "failed"
+
     def verify(self, method: str, args: dict[str, Any] | None = None) -> dict[str, Any]:
         args = args or {}
         try:
             if method == "browser" or method.startswith("browser."):
                 browser = self.browser(str(args.get("profile") or "default"))
                 result = browser.verify(str(args.get("tab_id") or ""), args.get("expect") or {})
-                return {"verified": bool(result.get("verified")), "method": "browser.observe", "checks": result.get("checks", []), "evidence": result.get("evidence", {})}
+                verified = bool(result.get("verified"))
+                return {"verified": verified, "state": self._state(verified), "method": "browser.observe", "checks": result.get("checks", []), "evidence": result.get("evidence", {})}
             if method == "desktop" or method.startswith("desktop."):
                 d = self.desktop()
                 fg = d.foreground()
@@ -99,12 +107,20 @@ class AutomationService:
                     except Exception as exc:
                         checks.append({"name": "screenshot", "ok": False, "detail": type(exc).__name__})
                         verified = False
-                return {"verified": verified, "method": "desktop.observe", "checks": checks, "evidence": evidence}
+                return {"verified": verified, "state": self._state(verified), "method": "desktop.observe", "checks": checks, "evidence": evidence}
             raise ActionError("unknown_action", f"Cannot verify method: {method}")
         except ActionError:
             raise
         except (BrowserError, DesktopError, InputPaused, GeometryError) as exc:
             raise ActionError(getattr(exc, "code", "verify_failed"), getattr(exc, "message", str(exc))) from exc
+
+    def submit_two_factor(self, args: dict[str, Any]) -> dict[str, Any]:
+        """H5: enter a one-time code the user gave. The code is never stored or returned."""
+        try:
+            browser = self.browser(str(args.get("profile") or "default"))
+            return browser.two_factor(str(args.get("tab_id") or ""), args.get("code"))
+        except BrowserError as exc:
+            raise ActionError(exc.code, exc.message) from exc
 
     def close(self) -> None:
         for browser in list(self._browsers.values()):
@@ -143,7 +159,8 @@ class AutomationService:
             args = {"tab_id": args.get("tab_id")}
         elif op == "verify":
             result = browser.verify(str(args.get("tab_id") or ""), args.get("expect") or {})
-            return {"ok": bool(result.get("verified")), **result}
+            verified = bool(result.get("verified"))
+            return {"ok": verified, "state": self._state(verified), **result}
         elif op == "parallel":
             ops = args.get("ops") or []
             if not isinstance(ops, list) or not ops:

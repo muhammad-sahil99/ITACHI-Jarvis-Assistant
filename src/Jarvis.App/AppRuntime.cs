@@ -1,6 +1,7 @@
 using Jarvis.Core.Actions;
 using Jarvis.Core.Agents;
 using Jarvis.Core.Bridge;
+using Jarvis.Core.Features;
 using Jarvis.Core.Memory;
 using Jarvis.Core.Providers;
 
@@ -16,15 +17,17 @@ public sealed class AppRuntime : IAsyncDisposable
     public MemoryStore Memory { get; }
     public LeaseManager Leases { get; }
     public ApprovalBroker Approvals { get; }
+    public UserPromptBroker Prompts { get; }
+    public FeatureFlags Features { get; }
     public TaskHarness Harness { get; }
     public LlmAgentBrain Brain { get; }
     public AgentTeamSystem Agents { get; }
 
     public string PythonCommand => $"{Path.GetFileName(PythonExecutable)} · protocol {BridgeClient.ProtocolVersion}";
 
-    private AppRuntime(string home, string pythonDir, string pythonExe, BridgeClient bridge, MemoryStore memory, LeaseManager leases, ApprovalBroker approvals, TaskHarness harness, LlmAgentBrain brain, AgentTeamSystem agents)
+    private AppRuntime(string home, string pythonDir, string pythonExe, BridgeClient bridge, MemoryStore memory, LeaseManager leases, ApprovalBroker approvals, UserPromptBroker prompts, FeatureFlags features, TaskHarness harness, LlmAgentBrain brain, AgentTeamSystem agents)
     {
-        Home = home; PythonDir = pythonDir; PythonExecutable = pythonExe; Bridge = bridge; Memory = memory; Leases = leases; Approvals = approvals; Harness = harness; Brain = brain; Agents = agents;
+        Home = home; PythonDir = pythonDir; PythonExecutable = pythonExe; Bridge = bridge; Memory = memory; Leases = leases; Approvals = approvals; Prompts = prompts; Features = features; Harness = harness; Brain = brain; Agents = agents;
         Providers = new ProviderClient(bridge);
     }
 
@@ -67,13 +70,16 @@ public sealed class AppRuntime : IAsyncDisposable
             bridge = BridgeClient.Start(options);
             bridge.InitializeAsync().GetAwaiter().GetResult();
 
+            var features = FeatureFlags.FromBridge(bridge);
             var memory = new MemoryStore(Path.Combine(home, "memory", "jarvis.db"));
             var leases = new LeaseManager();
             var approvals = new ApprovalBroker();
-            var harness = new TaskHarness(new BridgeActionGateway(bridge, memory), approvals, leases);
-            var brain = new LlmAgentBrain(new BridgeAiChat(bridge));
+            var prompts = new UserPromptBroker();
+            var ledger = features.IsEnabled("H2") ? new IdempotencyLedger(Path.Combine(home, "action-ledger.json")) : null;
+            var harness = new TaskHarness(new BridgeActionGateway(bridge, memory), approvals, leases, ledger, prompts, features);
+            var brain = new LlmAgentBrain(new BridgeAiChat(bridge), features: features);
             var agents = new AgentTeamSystem(brain, harness, memory, Path.Combine(home, "logs", "agents.jsonl"));
-            return new AppRuntime(home, pythonDir, pythonExe, bridge, memory, leases, approvals, harness, brain, agents);
+            return new AppRuntime(home, pythonDir, pythonExe, bridge, memory, leases, approvals, prompts, features, harness, brain, agents);
         }
         catch
         {

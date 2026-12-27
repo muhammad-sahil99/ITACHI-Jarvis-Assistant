@@ -22,11 +22,11 @@ CONNECTOR_ORDER = [
 
 
 class ConnectorRegistry:
-    def __init__(self, automation: AutomationService, voice: Any, home: Path | str, emit=None, transport=None):
+    def __init__(self, automation: AutomationService, voice: Any, home: Path | str, emit=None, transport=None, vault: Any = None, use_vault: Any = None):
         self.automation = automation
         self.voice = voice
         self.emit = emit or (lambda _n, _d: None)
-        self.secrets = SecretStore(Path(home) / "connector-secrets.json")
+        self.secrets = SecretStore(Path(home) / "connector-secrets.json", vault=vault, use_vault=use_vault)
         self.whatsapp = WhatsAppConnector(automation, voice, emit=self.emit, headless=False)
         self.api: dict[str, Connector] = {
             "slack": SlackConnector(transport),
@@ -108,7 +108,11 @@ class ConnectorRegistry:
 
     def verify(self, connector_id: str, action: str, args: dict[str, Any] | None, evidence: dict[str, Any] | None) -> dict[str, Any]:
         result = self.get(connector_id).verify(action, args or {}, evidence or {})
-        return {"verified": bool(result.get("verified")) and not result.get("unverifiable"), "detail": result.get("detail", ""), "raw": result}
+        unverifiable = bool(result.get("unverifiable"))
+        verified = bool(result.get("verified")) and not unverifiable
+        # H1 three-state result: verified, failed or unknown (no independent read-back).
+        state = "unknown" if unverifiable else ("verified" if verified else "failed")
+        return {"verified": verified, "state": state, "detail": result.get("detail", ""), "raw": result}
 
     def recover(self, connector_id: str) -> dict[str, Any]:
         conn = self.get(connector_id)

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import random
+import re
 import threading
 import time
 import urllib.parse
@@ -19,12 +20,41 @@ from .safety import InputPaused
 
 LOCATOR_JS = (Path(__file__).with_name("locator.js")).read_text(encoding="utf-8")
 
+# H5: fields that need a one-time code from the user. JARVIS never types into
+# these as a model action; the code comes from the user through automation.two_factor.
+_SENSITIVE_TARGET_RE = re.compile(r"pass(word|code)?|pin\b|card|cvv|cvc|secret|token|one.time|\botp\b|verification|2fa|mfa", re.I)
+_TWO_FACTOR_CODE_RE = re.compile(r"^[A-Za-z0-9 -]{4,32}$")
+_TWO_FACTOR_FIND_JS = """() => {
+    const re = /one.time|\\botp\\b|verification code|security code|auth(entication)? code|2fa|mfa/i;
+    const inputs = Array.from(document.querySelectorAll('input')).filter((el) => {
+        const style = getComputedStyle(el);
+        const box = el.getBoundingClientRect();
+        return style.visibility !== 'hidden' && style.display !== 'none' && box.width >= 3 && box.height >= 3 && !el.disabled && !el.readOnly;
+    });
+    return inputs.find((el) => {
+        const auto = (el.getAttribute('autocomplete') || '').toLowerCase();
+        if (auto === 'one-time-code') return true;
+        const text = (el.name || '') + ' ' + (el.id || '') + ' ' + (el.getAttribute('aria-label') || '') + ' ' + (el.placeholder || '');
+        return re.test(text);
+    }) || null;
+}"""
+
 
 class BrowserError(RuntimeError):
     def __init__(self, code: str, message: str):
         super().__init__(message)
         self.code = code
         self.message = message
+
+
+def normalize_two_factor_code(code: Any) -> str:
+    """Check a user-supplied one-time code. The code never appears in an error."""
+    if not isinstance(code, str):
+        raise BrowserError("bad_code", "Enter the one-time code from your authenticator app.")
+    clean = code.strip()
+    if not _TWO_FACTOR_CODE_RE.match(clean):
+        raise BrowserError("bad_code", "Enter the one-time code from your authenticator app.")
+    return clean
 
 
 def checked_url(raw: str) -> str:
@@ -401,11 +431,19 @@ class HumanBrowser:
                 await control.release()
         return {"ok": True, "method": "browser.dom_click", "target": name, "role": info.get("role"), "tab_id": tab.id, "url": tab.page.url, "title": await self._title(tab.page), "detail": f"Clicked {name} in its private page world."}
 
+    async def _has_two_factor_field(self, tab: Tab) -> bool:
+        try:
+            return bool(await tab.page.evaluate(f"() => {{ const find = {_TWO_FACTOR_FIND_JS}; return !!find(); }}"))
+        except Exception:
+            return False
+
     async def _type(self, tab_id: str, name: str, text: str, scope: str | None = None) -> dict[str, Any]:
         if not isinstance(text, str) or len(text) > 10_000 or any(ch in text for ch in "\x00\r"):
             raise BrowserError("bad_text", "Text is empty, too long, or contains control characters.")
         tab = self._tab(tab_id)
         async with tab.lock:
+            if _SENSITIVE_TARGET_RE.search(str(name or "")) and await self._has_two_factor_field(tab):
+                raise BrowserError("two_factor_required", f"This page asks for a one-time code for '{name}'. Enter it in the JARVIS prompt; it is not given to the model.")
             control, info = await self._locate(tab, "type", name, scope)
             try:
                 await self._human_click(tab, info, control=control)
@@ -430,6 +468,24 @@ class HumanBrowser:
             finally:
                 await control.release()
         return {"ok": True, "method": "browser.type", "target": name, "role": "field", "tab_id": tab.id, "url": tab.page.url, "title": await self._title(tab.page), "detail": f"Typed into {name}."}
+
+    async def _two_factor(self, tab_id: str, code: Any) -> dict[str, Any]:
+        """Enter a one-time code the user gave directly. The code is not stored or returned."""
+        clean = normalize_two_factor_code(code)
+        tab = self._tab(tab_id)
+        async with tab.lock:
+            try:
+                focused = bool(await tab.page.evaluate(f"() => {{ const find = {_TWO_FACTOR_FIND_JS}; const el = find(); if (!el) return false; el.focus(); try {{ el.select(); }} catch (_) {{}} return true; }}"))
+            except Exception as exc:
+                raise BrowserError("page_error", "The page could not be read for a one-time code field.") from exc
+            if not focused:
+                raise BrowserError("two_factor_field_missing", "No one-time code field is visible on the page.")
+            await tab.page.keyboard.type(clean, delay=self._rng.uniform(55, 110))
+            await asyncio.sleep(0.1)
+            await tab.page.keyboard.press("Enter")
+            await asyncio.sleep(0.2)
+            title = await self._title(tab.page)
+        return {"ok": True, "method": "browser.two_factor", "tab_id": tab_id, "url": tab.page.url, "title": title, "submitted": True, "detail": "The one-time code was submitted to the page. It is not saved."}
 
     @staticmethod
     async def _active_editable(tab: Tab) -> bool:
@@ -547,7 +603,7 @@ class HumanBrowser:
         if not checks:
             checks.append({"name": "page_open", "ok": bool(url and url != "about:blank"), "detail": url})
         verified = all(c["ok"] for c in checks)
-        return {"verified": verified, "method": "browser.observe", "checks": checks, "evidence": {"url": url, "title": title, "text_excerpt": text[:500]}}
+        return {"verified": verified, "state": "verified" if verified else "failed", "method": "browser.observe", "checks": checks, "evidence": {"url": url, "title": title, "text_excerpt": text[:500]}}
 
     async def _run_parallel(self, ops: list[dict[str, Any]], max_concurrency: int = 4) -> list[dict[str, Any]]:
         sem = asyncio.Semaphore(max(1, min(8, int(max_concurrency))))
@@ -606,6 +662,11 @@ class HumanBrowser:
     def verify(self, tab_id: str, expect: dict[str, Any] | None = None, timeout: float = 45.0) -> dict[str, Any]:
         self._require()
         return self._submit(self._verify(tab_id, expect), timeout=timeout)
+
+    def two_factor(self, tab_id: str, code: Any, timeout: float = 60.0) -> dict[str, Any]:
+        normalize_two_factor_code(code)  # reject a bad code before starting the browser
+        self._require()
+        return self._submit(self._two_factor(tab_id, code), timeout=timeout)
 
     def run_parallel(self, ops: list[dict[str, Any]], max_concurrency: int = 4, timeout: float = 150.0) -> list[dict[str, Any]]:
         self._require()

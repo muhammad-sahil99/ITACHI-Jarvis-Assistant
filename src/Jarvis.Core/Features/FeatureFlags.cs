@@ -1,0 +1,52 @@
+using System.Text.Json;
+using Jarvis.Core.Bridge;
+
+namespace Jarvis.Core.Features;
+
+/// <summary>
+/// Feature switches for the C# host, read once from the sidecar (features.json).
+/// With no bridge values, the switches of the groups that were built here (H1-H5)
+/// use the same "on" default as the Python FeatureStore.
+/// </summary>
+public sealed class FeatureFlags
+{
+    private static readonly HashSet<string> BuiltGroupDefaults = new(StringComparer.OrdinalIgnoreCase) { "H1", "H2", "H3", "H4", "H5" };
+    private readonly IReadOnlyDictionary<string, bool>? _values;
+
+    public FeatureFlags(IReadOnlyDictionary<string, bool>? values = null) { _values = values; }
+
+    public bool IsEnabled(string featureId)
+    {
+        string id = (featureId ?? "").Trim().ToUpperInvariant();
+        if (_values is not null)
+        {
+            foreach (var pair in _values)
+                if (pair.Key.Equals(id, StringComparison.OrdinalIgnoreCase)) return pair.Value;
+            return false;
+        }
+        return BuiltGroupDefaults.Contains(id);
+    }
+
+    public static FeatureFlags FromJson(JsonElement features)
+    {
+        var map = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
+        if (features.ValueKind == JsonValueKind.Object)
+        {
+            foreach (var prop in features.EnumerateObject())
+                if (prop.Value.ValueKind is JsonValueKind.True or JsonValueKind.False) map[prop.Name] = prop.Value.GetBoolean();
+        }
+        return new FeatureFlags(map);
+    }
+
+    public static FeatureFlags FromBridge(BridgeClient bridge)
+    {
+        try
+        {
+            var data = bridge.CallAsync("features.get", null, TimeSpan.FromSeconds(20)).GetAwaiter().GetResult();
+            if (data.ValueKind == JsonValueKind.Object && data.TryGetProperty("features", out var features))
+                return FromJson(features);
+        }
+        catch { /* keep the built-group defaults when the catalog is not readable */ }
+        return new FeatureFlags();
+    }
+}

@@ -1,6 +1,7 @@
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using Jarvis.Core.Bridge;
+using Jarvis.Core.Features;
 
 namespace Jarvis.Core.Actions;
 
@@ -64,18 +65,35 @@ public static class MethodCatalog
 /// Runs one action: policy check, execute, then an independent read-back. A
 /// success is returned only when that read-back passes. Failed variants are
 /// recorded and never tried again in the same action.
+///
+/// Feature switches (H1-H5) gate the newer trust rules:
+/// H1 three-state read-back (verified / failed / unknown), H2 persisted
+/// fingerprint ledger, H3 method+args risk classifier before approval,
+/// H5 ask-the-user one-time code flow.
 /// </summary>
 public sealed class TaskHarness
 {
+    private static readonly HashSet<string> TwoFactorCodes = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "two_factor_required", "two_factor", "needs_2fa", "verification_required",
+    };
+
     private readonly IActionGateway _gateway;
     private readonly IApprovalPolicy _policy;
     private readonly LeaseManager? _leases;
+    private readonly IdempotencyLedger? _ledger;
+    private readonly IUserPromptPolicy? _prompts;
+    private readonly FeatureFlags _features;
 
-    public TaskHarness(IActionGateway gateway, IApprovalPolicy policy, LeaseManager? leases = null)
+    public TaskHarness(IActionGateway gateway, IApprovalPolicy policy, LeaseManager? leases = null,
+        IdempotencyLedger? ledger = null, IUserPromptPolicy? prompts = null, FeatureFlags? features = null)
     {
         _gateway = gateway;
         _policy = policy;
         _leases = leases;
+        _ledger = ledger;
+        _prompts = prompts;
+        _features = features ?? new FeatureFlags();
     }
 
     public static string Fingerprint(string method, string target, Dictionary<string, object?>? args)
@@ -94,6 +112,11 @@ public sealed class TaskHarness
     public async Task<ActionOutcome> ExecuteAsync(PlannedAction action, string agent, CancellationToken ct = default)
     {
         if (string.IsNullOrWhiteSpace(action.Method)) return new ActionOutcome { Verified = false, BlockCode = "bad_action", Detail = "The action has no method." };
+        bool h1 = _features.IsEnabled("H1");
+        bool h2 = _features.IsEnabled("H2") && _ledger is not null;
+        bool h3 = _features.IsEnabled("H3");
+        bool h5 = _features.IsEnabled("H5") && _prompts is not null;
+
         var attempts = new List<ActionAttempt>();
         var failed = new HashSet<string>(StringComparer.Ordinal);
         var variants = MethodCatalog.Variants(action);
@@ -104,13 +127,30 @@ public sealed class TaskHarness
             string fingerprint = Fingerprint(variant.Method, action.Target, args);
             if (!failed.Add(fingerprint)) continue; // never repeat a failed method + target + arguments
             var candidate = action.CloneWith(variant.Method, args);
+            if (h3) candidate = RiskClassifier.Apply(candidate);
+
+            if (h2)
+            {
+                var prior = _ledger!.Find(fingerprint);
+                if (prior is not null)
+                {
+                    if (string.Equals(prior.State, nameof(LedgerState.Verified), StringComparison.OrdinalIgnoreCase))
+                    {
+                        attempts.Add(new ActionAttempt(variant.Method, fingerprint, false, true, "Already completed and verified earlier; not repeated.", "already_done", VerificationState.Verified));
+                        return new ActionOutcome { Verified = true, VerifyState = VerificationState.Verified, Method = variant.Method, Detail = "Already completed and verified earlier; not repeated.", Attempts = attempts };
+                    }
+                    attempts.Add(new ActionAttempt(variant.Method, fingerprint, false, false, "Skipped: this exact action already failed earlier and is not retried.", "already_failed", VerificationState.Failed));
+                    continue;
+                }
+            }
+
             bool approved;
             try { approved = await _policy.ApproveAsync(candidate, agent, ct).ConfigureAwait(false); }
             catch (OperationCanceledException) { throw; }
             if (!approved)
             {
-                attempts.Add(new ActionAttempt(variant.Method, fingerprint, false, false, "Not approved by the user or no approval UI is open.", "not_approved"));
-                return new ActionOutcome { Verified = false, Method = variant.Method, Detail = $"Not approved: {variant.Method} on {action.Target}. No further method was tried.", Attempts = attempts, BlockCode = "not_approved" };
+                attempts.Add(new ActionAttempt(variant.Method, fingerprint, false, false, "Not approved by the user or no approval UI is open.", "not_approved", VerificationState.Failed));
+                return new ActionOutcome { Verified = false, VerifyState = VerificationState.Failed, Method = variant.Method, Detail = $"Not approved: {variant.Method} on {action.Target}. No further method was tried.", Attempts = attempts, BlockCode = "not_approved" };
             }
 
             IDisposable? lease = null;
@@ -125,31 +165,95 @@ public sealed class TaskHarness
                 catch (BridgeException e) { executed = new ActionResult(false, e.Message, default, e.Code); }
                 catch (Exception e) { executed = new ActionResult(false, $"{variant.Label} failed: {e.Message}", default, "exception"); }
 
+                if (h5 && !executed.Ok && IsTwoFactorCode(executed.Code))
+                {
+                    string? code = await AskTwoFactorAsync(candidate, executed, agent, ct).ConfigureAwait(false);
+                    if (code is null)
+                    {
+                        executed = new ActionResult(false, "A one-time code is needed, but the user did not give one. Nothing was submitted.", executed.Data, "two_factor_not_given");
+                    }
+                    else
+                    {
+                        string? profile = ArgText(candidate.Args, "profile");
+                        string? tabId = ArgText(candidate.Args, "tab_id") ?? JsonText(executed.Data, "tab_id");
+                        try { executed = await _gateway.SubmitTwoFactorAsync(profile, tabId, code, ct).ConfigureAwait(false); }
+                        catch (OperationCanceledException) { throw; }
+                        catch (BridgeException e) { executed = new ActionResult(false, e.Message, default, e.Code); }
+                        catch (Exception e) { executed = new ActionResult(false, "The one-time code could not be submitted: " + e.Message, default, "two_factor_failed"); }
+                    }
+                }
+
                 if (!executed.Ok)
                 {
-                    attempts.Add(new ActionAttempt(variant.Method, fingerprint, true, false, executed.Detail, executed.Code));
+                    attempts.Add(new ActionAttempt(variant.Method, fingerprint, true, false, executed.Detail, executed.Code, VerificationState.Failed));
+                    if (h2) _ledger!.Record(fingerprint, variant.Method, action.Target, LedgerState.Failed, agent, executed.Detail);
                     continue; // try a genuinely different method, not this one again
                 }
 
                 VerificationResult verified;
                 try { verified = await _gateway.VerifyAsync(candidate, executed, ct).ConfigureAwait(false); }
                 catch (OperationCanceledException) { throw; }
-                catch (BridgeException e) { verified = new VerificationResult(false, e.Message); }
-                catch (Exception e) { verified = new VerificationResult(false, $"Read-back failed: {e.Message}"); }
+                catch (BridgeException e) { verified = VerificationResult.Unknown(e.Message); }
+                catch (Exception e) { verified = VerificationResult.Unknown("Read-back failed: " + e.Message); }
 
-                attempts.Add(new ActionAttempt(variant.Method, fingerprint, true, verified.Verified, verified.Verified ? verified.Detail : $"Executed, but read-back did not confirm it. {verified.Detail}", verified.Verified ? null : "unverified"));
-                if (verified.Verified)
+                VerificationState state = h1 ? verified.Outcome : (verified.Verified ? VerificationState.Verified : VerificationState.Failed);
+                if (state == VerificationState.Verified)
                 {
-                    return new ActionOutcome { Verified = true, Method = variant.Method, Detail = string.IsNullOrWhiteSpace(verified.Detail) ? executed.Detail : verified.Detail, Evidence = verified.Data, Attempts = attempts };
+                    attempts.Add(new ActionAttempt(variant.Method, fingerprint, true, true, verified.Detail, null, VerificationState.Verified));
+                    if (h2) _ledger!.Record(fingerprint, variant.Method, action.Target, LedgerState.Verified, agent, verified.Detail);
+                    return new ActionOutcome { Verified = true, VerifyState = VerificationState.Verified, Method = variant.Method, Detail = string.IsNullOrWhiteSpace(verified.Detail) ? executed.Detail : verified.Detail, Evidence = verified.Data, Attempts = attempts };
                 }
+                if (h1 && state == VerificationState.Unknown)
+                {
+                    // The action ran. Read-back could not tell us the result, so we stop
+                    // instead of trying another method that could act twice.
+                    string detail = "Executed, but read-back is unknown. " + verified.Detail;
+                    attempts.Add(new ActionAttempt(variant.Method, fingerprint, true, false, detail, "unverified", VerificationState.Unknown));
+                    if (h2) _ledger!.Record(fingerprint, variant.Method, action.Target, LedgerState.Unknown, agent, detail);
+                    return new ActionOutcome { Verified = false, VerifyState = VerificationState.Unknown, Method = variant.Method, Detail = detail, Evidence = verified.Data, Attempts = attempts, BlockCode = "unverified" };
+                }
+                attempts.Add(new ActionAttempt(variant.Method, fingerprint, true, false, $"Executed, but read-back did not confirm it. {verified.Detail}", "unverified", VerificationState.Failed));
+                if (h2) _ledger!.Record(fingerprint, variant.Method, action.Target, LedgerState.Failed, agent, verified.Detail);
                 // Execution happened. If the read-back failed, do not repeat the same method; try the next variant.
             }
             finally { lease?.Dispose(); }
         }
 
+        bool skippedOnly = attempts.Count > 0 && attempts.All(a => a.Code == "already_failed");
+        if (skippedOnly)
+            return new ActionOutcome { Verified = false, VerifyState = VerificationState.Failed, Detail = $"{action.Target}: this exact action already failed earlier and was not retried.", Attempts = attempts, BlockCode = "already_failed" };
         string summary = attempts.Count == 0
             ? $"No method is available for {action.Method} on {action.Target}."
             : $"{action.Target}: {attempts.Count} method(s) failed or could not be confirmed. Last: {attempts[^1].Detail}";
-        return new ActionOutcome { Verified = false, Detail = summary, Attempts = attempts, BlockCode = "methods_exhausted" };
+        return new ActionOutcome { Verified = false, VerifyState = VerificationState.Failed, Detail = summary, Attempts = attempts, BlockCode = "methods_exhausted" };
+    }
+
+    private static bool IsTwoFactorCode(string? code) => !string.IsNullOrWhiteSpace(code) && TwoFactorCodes.Contains(code.Trim());
+
+    private async Task<string?> AskTwoFactorAsync(PlannedAction candidate, ActionResult executed, string agent, CancellationToken ct)
+    {
+        var prompt = new UserPromptRequest(
+            Guid.NewGuid().ToString("N")[..12], agent, "two_factor", "One-time code needed",
+            $"Enter the one-time code for {candidate.Method} on {candidate.Target}. The code goes only to the page. JARVIS does not save it and does not give it to the model.",
+            candidate.Target ?? "");
+        string? answer = await _prompts!.AskAsync(prompt, ct).ConfigureAwait(false);
+        if (string.IsNullOrWhiteSpace(answer)) return null;
+        string code = answer.Trim();
+        if (code.Length is < 4 or > 32 || code.Any(char.IsControl)) return null;
+        return code;
+    }
+
+    private static string? ArgText(Dictionary<string, object?>? args, string key)
+    {
+        if (args is null || !args.TryGetValue(key, out var value) || value is null) return null;
+        if (value is string s) return string.IsNullOrWhiteSpace(s) ? null : s;
+        if (value is JsonElement e && e.ValueKind == JsonValueKind.String) return e.GetString();
+        return value.ToString();
+    }
+
+    private static string? JsonText(JsonElement data, string name)
+    {
+        if (data.ValueKind != JsonValueKind.Object || !data.TryGetProperty(name, out var value) || value.ValueKind != JsonValueKind.String) return null;
+        return value.GetString();
     }
 }

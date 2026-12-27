@@ -325,7 +325,7 @@ public sealed class AgentTeamSystem : IAsyncDisposable
         }
     }
 
-    internal async Task<string> SendHelpRequestAsync(AgentActor from, string helper, string problem, CancellationToken ct)
+    internal async Task<string> SendHelpRequestAsync(AgentActor from, string helper, string problem, CancellationToken ct, IReadOnlyList<string>? tried = null)
     {
         var targets = new[] { helper, from.Profile.Leader, "Chef" }.Where(n => !string.IsNullOrWhiteSpace(n)).Select(n => n!).Distinct(StringComparer.OrdinalIgnoreCase).ToList();
         string chosen = "Chef";
@@ -343,7 +343,8 @@ public sealed class AgentTeamSystem : IAsyncDisposable
                 if (task != null) { task.Status = TeamTaskStatus.Blocked; task.UpdatedAt = DateTimeOffset.UtcNow; }
             }
         }
-        var payload = ToElement(new Dictionary<string, object?> { ["request"] = "help", ["from"] = from.Name, ["problem"] = problem, ["team_id"] = team?.Id, ["task_id"] = from.TaskId });
+        // H2: show the helper which method+target+args fingerprints already failed, so nobody retries them.
+        var payload = ToElement(new Dictionary<string, object?> { ["request"] = "help", ["from"] = from.Name, ["problem"] = problem, ["team_id"] = team?.Id, ["task_id"] = from.TaskId, ["tried"] = tried ?? new List<string>() });
         Post(new AgentMessage { From = from.Name, To = chosen, Kind = "help.request", TeamId = team?.Id, TaskId = from.TaskId, Payload = payload, ReplyTo = from.Name });
         Log(new { type = "help.request", from = from.Name, to = chosen, problem });
         await Task.CompletedTask.ConfigureAwait(false);
@@ -599,14 +600,17 @@ public sealed class AgentTeamSystem : IAsyncDisposable
             {
                 if (isChef)
                 {
-                    string message = "I could not finish that safely. " + blockDetail;
+                    string lead = lastOutcome?.VerifyState == VerificationState.Unknown ? "I could not confirm that result. " : "I could not finish that safely. ";
+                    string message = lead + blockDetail;
                     if (userEnv?.Reply == null) _system.EmitUser(message);
                     await _system.Memory.AddShortTermAsync(session, "private", Name, "assistant", message, ct).ConfigureAwait(false);
                     SetState("Idle", "", false);
                     userEnv?.Reply?.TrySetResult(message);
                     return;
                 }
-                string helper = await _system.SendHelpRequestAsync(this, Profile.Leader ?? "Chef", blockDetail, ct).ConfigureAwait(false);
+                // After failures the agent does not try again alone: it asks another agent, with the tried fingerprints.
+                var tried = lastOutcome?.Attempts.Where(a => !a.Verified).Select(a => $"{a.Method}: {a.Code ?? a.State.ToString().ToLowerInvariant()} [{a.Fingerprint}]").ToList() ?? new List<string>();
+                string helper = await _system.SendHelpRequestAsync(this, Profile.Leader ?? "Chef", blockDetail, ct, tried).ConfigureAwait(false);
                 lock (_sync) { _waitingOn = helper; _updated = DateTimeOffset.UtcNow; }
                 SetState("WaitingOnAgent", $"Waiting for help from {helper}: {blockDetail}", false, helper);
                 return;

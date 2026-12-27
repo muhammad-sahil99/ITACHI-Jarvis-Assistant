@@ -85,6 +85,10 @@ public class LlmAgentBrainTests
         Assert.False(features.GetProperty("features").GetProperty("B4").GetBoolean());
         Assert.True(features.GetProperty("features").GetProperty("C1").GetBoolean());
         var info = await bridge.CallAsync("system.info");
-        Assert.Equal(1, info.GetProperty("data_version").GetInt32());
+        Assert.Equal(2, info.GetProperty("data_version").GetInt32());
+        var vault = await bridge.CallAsync("vault.status");
+        Assert.True(vault.GetProperty("enabled").GetBoolean());
+        Assert.Equal(0, vault.GetProperty("entries").GetInt32());
+        Assert.Equal("", vault.GetProperty("error").GetString());
     }
 }

@@ -73,15 +73,17 @@ public sealed class BridgeActionGateway : IActionGateway
             if (method.StartsWith("connector.", StringComparison.Ordinal))
             {
                 string[] parts = method.Split('.', 3);
-                if (parts.Length < 3) return new VerificationResult(false, "Bad connector action.");
+                if (parts.Length < 3) return VerificationResult.FailedResult("Bad connector action.");
                 var data = await _bridge.CallAsync("connectors.verify", new Dictionary<string, object?> { ["connector_id"] = parts[1], ["action"] = parts[2], ["args"] = args, ["evidence"] = execution.Data }, TimeSpan.FromSeconds(120), ct).ConfigureAwait(false);
                 bool verified = data.ValueKind == JsonValueKind.Object && data.TryGetProperty("verified", out var v) && v.ValueKind == JsonValueKind.True;
-                return new VerificationResult(verified, Detail(data, verified ? "Read-back confirmed the result." : "Read-back did not confirm the result."), data);
+                bool unverifiable = data.ValueKind == JsonValueKind.Object && ((data.TryGetProperty("unverifiable", out var u) && u.ValueKind == JsonValueKind.True) || (data.TryGetProperty("raw", out var raw) && raw.ValueKind == JsonValueKind.Object && raw.TryGetProperty("unverifiable", out var ru) && ru.ValueKind == JsonValueKind.True));
+                VerificationState state = unverifiable || StateText(data) == "unknown" ? VerificationState.Unknown : (verified ? VerificationState.Verified : VerificationState.Failed);
+                return new VerificationResult(verified, Detail(data, verified ? "Read-back confirmed the result." : "Read-back did not confirm the result."), data, state);
             }
             if (method.StartsWith("browser.", StringComparison.Ordinal))
             {
                 if (method == "browser.parallel")
-                    return new VerificationResult(false, "Parallel browser batches are not auto-verified. Use one verified action per tab or add explicit checks.");
+                    return VerificationResult.Unknown("Parallel browser batches are not auto-verified. Use one verified action per tab or add explicit checks.");
                 string? tabId = null;
                 if (args.TryGetValue("tab_id", out var t) && t is not null) tabId = t.ToString();
                 if (execution.Data.ValueKind == JsonValueKind.Object && execution.Data.TryGetProperty("tab_id", out var rt) && rt.ValueKind == JsonValueKind.String && rt.GetString() is { Length: > 0 } fromResult)
@@ -98,21 +100,47 @@ public sealed class BridgeActionGateway : IActionGateway
                     var failed = checks.EnumerateArray().Where(c => !(c.TryGetProperty("ok", out var ok) && ok.ValueKind == JsonValueKind.True)).Select(c => c.TryGetProperty("name", out var n) ? n.GetString() : "check").ToList();
                     if (failed.Count > 0) detail = "Page read-back failed: " + string.Join(", ", failed) + ".";
                 }
-                return new VerificationResult(verified, detail, data);
+                VerificationState state = verified ? VerificationState.Verified : (StateText(data) == "unknown" ? VerificationState.Unknown : VerificationState.Failed);
+                return new VerificationResult(verified, detail, data, state);
             }
             if (method.StartsWith("desktop.", StringComparison.Ordinal))
             {
                 var verifyArgs = new Dictionary<string, object?> { ["expect"] = action.Expect ?? new Dictionary<string, object?>() };
                 var data = await _bridge.CallAsync("automation.verify", new Dictionary<string, object?> { ["method"] = "desktop", ["args"] = verifyArgs }, TimeSpan.FromSeconds(60), ct).ConfigureAwait(false);
                 bool verified = data.ValueKind == JsonValueKind.Object && data.TryGetProperty("verified", out var v) && v.ValueKind == JsonValueKind.True;
-                return new VerificationResult(verified, verified ? "Desktop read-back confirmed the expected window state." : "Desktop read-back did not confirm the expected window state. Add expect.title_contains for a real check.", data);
+                VerificationState state = verified ? VerificationState.Verified : (StateText(data) == "unknown" ? VerificationState.Unknown : VerificationState.Failed);
+                return new VerificationResult(verified, verified ? "Desktop read-back confirmed the expected window state." : "Desktop read-back did not confirm the expected window state. Add expect.title_contains for a real check.", data, state);
             }
         }
         catch (BridgeException e)
         {
-            return new VerificationResult(false, e.Message);
+            return VerificationResult.Unknown(e.Message);
         }
-        return new VerificationResult(false, $"Nothing can verify '{action.Method}'.");
+        catch (TimeoutException e)
+        {
+            return VerificationResult.Unknown(e.Message);
+        }
+        return VerificationResult.Unknown($"Nothing can verify '{action.Method}'.");
+    }
+
+    private static string StateText(JsonElement data) =>
+        data.ValueKind == JsonValueKind.Object && data.TryGetProperty("state", out var s) && s.ValueKind == JsonValueKind.String ? (s.GetString() ?? "").ToLowerInvariant() : "";
+
+    public async Task<ActionResult> SubmitTwoFactorAsync(string? profile, string? tabId, string code, CancellationToken ct = default)
+    {
+        try
+        {
+            var args = new Dictionary<string, object?> { ["code"] = code };
+            if (!string.IsNullOrWhiteSpace(profile)) args["profile"] = profile;
+            if (!string.IsNullOrWhiteSpace(tabId)) args["tab_id"] = tabId;
+            var data = await _bridge.CallAsync("automation.two_factor", args, TimeSpan.FromSeconds(90), ct).ConfigureAwait(false);
+            bool ok = IsOk(data);
+            return new ActionResult(ok, Detail(data, ok ? "The one-time code was submitted to the page." : "The one-time code was not submitted."), data, ok ? null : "two_factor_failed");
+        }
+        catch (BridgeException e)
+        {
+            return new ActionResult(false, e.Message, default, e.Code);
+        }
     }
 
     private static string ScopeOf(Dictionary<string, object?> args) => args.TryGetValue("namespace", out var ns) && ns is not null ? ns.ToString()! : "shared";

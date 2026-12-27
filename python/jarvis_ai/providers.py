@@ -218,8 +218,13 @@ class ProviderService:
 
     def remove_key(self, provider_id: str, key_id: str) -> dict[str, Any]:
         p = self._provider(provider_id)
+        removed = [k for k in p["keys"] if k.get("id") == key_id]
         p["keys"] = [k for k in p["keys"] if k.get("id") != key_id]
         self.config = self.store.save(self.config)
+        delete_secret = getattr(self.store, "delete_key_secret", None)
+        if callable(delete_secret):
+            for k in removed:
+                delete_secret(p["id"], str(k.get("id") or ""))
         return redact(self.config)
 
     # ---------- model discovery ----------

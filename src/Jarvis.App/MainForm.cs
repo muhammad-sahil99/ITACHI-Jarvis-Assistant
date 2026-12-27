@@ -36,6 +36,13 @@ public sealed class MainForm : Form
     private readonly GlowButton _approveButton;
     private readonly GlowButton _denyButton;
     private ApprovalRequest? _currentApproval;
+    private readonly Queue<UserPromptRequest> _promptQueue = new();
+    private readonly Label _promptTitle = Theme.MakeLabel("", Theme.Bold, Theme.Text);
+    private readonly Label _promptMeta = Theme.MakeLabel("", Theme.Small, Theme.Muted);
+    private readonly TextBox _promptInput = new() { BackColor = Theme.PanelAlt, ForeColor = Theme.Text, BorderStyle = BorderStyle.FixedSingle, Font = Theme.Base, UseSystemPasswordChar = true, MaxLength = 32 };
+    private readonly GlowButton _promptSendButton;
+    private readonly GlowButton _promptCancelButton;
+    private UserPromptRequest? _currentPrompt;
     private int _agentsDirty = 1;
     private string _section = "Chat";
 
@@ -136,9 +143,10 @@ public sealed class MainForm : Form
         _centerLayout.Dock = DockStyle.Fill;
         _centerLayout.BackColor = Theme.Bg;
         _centerLayout.ColumnCount = 1;
-        _centerLayout.RowCount = 2;
+        _centerLayout.RowCount = 3;
         _centerLayout.Margin = new Padding(0);
         _centerLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        _centerLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 0));
         _centerLayout.RowStyles.Add(new RowStyle(SizeType.Absolute, 0));
         _centerLayout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
 
@@ -168,6 +176,41 @@ public sealed class MainForm : Form
         };
         approvalWrap.Controls.Add(approvalCard);
 
+        // H5: a one-time code prompt. The code goes only to the sidecar's 2FA route.
+        var promptWrap = new Panel { Dock = DockStyle.Fill, BackColor = Theme.Bg, Padding = new Padding(0, 0, 0, 8), Visible = false };
+        var promptCard = new CardPanel { Dock = DockStyle.Fill, BackColor = Color.FromArgb(16, 29, 42), BorderColor = Theme.Cyan, Padding = new Padding(14, 8, 12, 8), Radius = 10 };
+        var promptTag = Theme.MakeLabel("ONE-TIME CODE", Theme.SmallBold, Theme.Cyan, 0, 4, 200, 18);
+        _promptTitle.Location = new Point(0, 22);
+        _promptTitle.Size = new Size(600, 24);
+        _promptMeta.Location = new Point(0, 46);
+        _promptMeta.Size = new Size(600, 20);
+        _promptInput.Location = new Point(0, 72);
+        _promptInput.Size = new Size(240, 26);
+        _promptSendButton = new GlowButton("SUBMIT CODE", ButtonKind.Primary, 130) { Anchor = AnchorStyles.Top | AnchorStyles.Right };
+        _promptCancelButton = new GlowButton("CANCEL", ButtonKind.Danger, 88) { Anchor = AnchorStyles.Top | AnchorStyles.Right };
+        _promptSendButton.Click += (_, _) => ResolvePrompt(_promptInput.Text);
+        _promptCancelButton.Click += (_, _) => ResolvePrompt(null);
+        _promptInput.KeyDown += (_, e) =>
+        {
+            if (e.KeyCode != Keys.Enter) return;
+            e.SuppressKeyPress = true;
+            ResolvePrompt(_promptInput.Text);
+        };
+        promptCard.Controls.AddRange(new Control[] { promptTag, _promptTitle, _promptMeta, _promptInput, _promptSendButton, _promptCancelButton });
+        promptCard.Resize += (_, _) =>
+        {
+            _promptSendButton.Location = new Point(promptCard.ClientSize.Width - 14 - _promptSendButton.Width, 68);
+            _promptCancelButton.Location = new Point(_promptSendButton.Left - 10 - _promptCancelButton.Width, 68);
+            int textWidth = Math.Max(160, _promptCancelButton.Left - 24);
+            _promptTitle.Width = textWidth; _promptMeta.Width = textWidth;
+        };
+        promptCard.Paint += (_, e) =>
+        {
+            using var pen = new Pen(Theme.Cyan, 3);
+            e.Graphics.DrawLine(pen, 1, 14, 1, promptCard.Height - 14);
+        };
+        promptWrap.Controls.Add(promptCard);
+
         var contentHost = new Panel { Dock = DockStyle.Fill, BackColor = Theme.Bg, Margin = new Padding(0) };
         _chat = new ChatView(_runtime, _activity.Add, SetStatus);
         _agentsView = new AgentsView(_runtime, _activity.Add, SetStatus);
@@ -187,7 +230,8 @@ public sealed class MainForm : Form
             contentHost.Controls.Add(view);
         }
         _centerLayout.Controls.Add(approvalWrap, 0, 0);
-        _centerLayout.Controls.Add(contentHost, 0, 1);
+        _centerLayout.Controls.Add(promptWrap, 0, 1);
+        _centerLayout.Controls.Add(contentHost, 0, 2);
         centerWrap.Controls.Add(_centerLayout);
 
         // Right: live roster.
@@ -230,6 +274,7 @@ public sealed class MainForm : Form
         _runtime.Agents.UserFacing += OnUserFacing;
         _runtime.Agents.AgentUpdated += OnAgentUpdated;
         _runtime.Approvals.Requested += OnApprovalRequested;
+        _runtime.Prompts.Requested += OnPromptRequested;
         _runtime.Bridge.Event += OnBridgeEvent;
         _runtime.Bridge.Stderr += OnBridgeStderr;
         _uiTimer.Tick += (_, _) => OnUiTimer();
@@ -310,6 +355,12 @@ public sealed class MainForm : Form
         try { BeginInvoke(new Action(() => EnqueueApproval(request))); } catch { }
     }
 
+    private void OnPromptRequested(UserPromptRequest prompt)
+    {
+        if (IsDisposed) return;
+        try { BeginInvoke(new Action(() => EnqueuePrompt(prompt))); } catch { }
+    }
+
     private void OnBridgeEvent(string name, System.Text.Json.JsonElement data)
     {
         if (IsDisposed) return;
@@ -376,13 +427,63 @@ public sealed class MainForm : Form
         }
     }
 
-    private void UpdateApprovalBadge()
+    private void UpdateApprovalBadge() => UpdateBadges();
+
+    private void UpdateBadges()
     {
-        int pending = _approvalQueue.Count + (_currentApproval is null ? 0 : 1);
-        if (pending > 0)
+        int approvals = _approvalQueue.Count + (_currentApproval is null ? 0 : 1);
+        int prompts = _promptQueue.Count + (_currentPrompt is null ? 0 : 1);
+        if (approvals > 0)
         {
-            _topStatus.Text = $"● APPROVAL NEEDED ({pending})";
+            _topStatus.Text = $"● APPROVAL NEEDED ({approvals})";
             _topStatus.ForeColor = Theme.Amber;
+        }
+        else if (prompts > 0)
+        {
+            _topStatus.Text = $"● CODE NEEDED ({prompts})";
+            _topStatus.ForeColor = Theme.Cyan;
+        }
+    }
+
+    // ---------- one-time code prompts (H5) ----------
+    private void EnqueuePrompt(UserPromptRequest prompt)
+    {
+        if (_currentPrompt is not null && _currentPrompt.Id == prompt.Id) return;
+        if (_currentPrompt is null && _promptQueue.Count == 0) { ShowPrompt(prompt); return; }
+        _promptQueue.Enqueue(prompt);
+        UpdateBadges();
+    }
+
+    private void ShowPrompt(UserPromptRequest prompt)
+    {
+        _currentPrompt = prompt;
+        _promptTitle.Text = $"{prompt.Agent} needs a one-time code  →  {prompt.Target}";
+        _promptMeta.Text = prompt.Message;
+        _promptInput.Text = "";
+        _centerLayout.RowStyles[1].Height = 112;
+        _centerLayout.Controls[1]!.Visible = true;
+        _activity.Add("prompt", $"Waiting for you: one-time code for {prompt.Target} ({prompt.Agent}). The code is not logged.");
+        _statusLeft.Text = "One-time code needed";
+        UpdateBadges();
+        _promptInput.Focus();
+    }
+
+    private void ResolvePrompt(string? answer)
+    {
+        var prompt = _currentPrompt;
+        if (prompt is null) return;
+        string? clean = string.IsNullOrWhiteSpace(answer) ? null : answer.Trim();
+        _currentPrompt = null;
+        _promptInput.Text = "";
+        _runtime.Prompts.Resolve(prompt.Id, clean);
+        _activity.Add("prompt", clean is null ? $"Code cancelled for {prompt.Target}." : $"Code given for {prompt.Target}. It is not saved or logged.");
+        if (_promptQueue.Count > 0) ShowPrompt(_promptQueue.Dequeue());
+        else
+        {
+            _centerLayout.Controls[1]!.Visible = false;
+            _centerLayout.RowStyles[1].Height = 0;
+            SetStatus(clean is null ? "Code cancelled. The agent will report that it could not continue." : "Code sent to the page. The agent is continuing.");
+            UpdateBadges();
         }
     }
 
@@ -391,7 +492,8 @@ public sealed class MainForm : Form
     {
         if (IsDisposed) return;
         if (Interlocked.Exchange(ref _agentsDirty, 0) == 1) RefreshAgents(false);
-        else if (_currentApproval is null && _approvalQueue.Count == 0 && _topStatus.Text.StartsWith("● APPROVAL", StringComparison.Ordinal)) RefreshAgents(true);
+        else if (_currentApproval is null && _approvalQueue.Count == 0 && _currentPrompt is null && _promptQueue.Count == 0 &&
+                 (_topStatus.Text.StartsWith("● APPROVAL", StringComparison.Ordinal) || _topStatus.Text.StartsWith("● CODE", StringComparison.Ordinal))) RefreshAgents(true);
     }
 
     private void RefreshAgents(bool force)
@@ -401,7 +503,7 @@ public sealed class MainForm : Form
         try { agents = _runtime.Agents.GetAgents(); } catch { return; }
         _roster.SetSnapshots(agents, force);
         _chat.UpdateCockpit(agents);
-        if (_currentApproval is null && _approvalQueue.Count == 0)
+        if (_currentApproval is null && _approvalQueue.Count == 0 && _currentPrompt is null && _promptQueue.Count == 0)
         {
             bool active = agents.Any(a => a.IsBusy || a.State == "WaitingOnAgent");
             _topStatus.Text = active ? "● AGENTS ACTIVE" : "● PYTHON CONNECTED";
@@ -429,6 +531,8 @@ public sealed class MainForm : Form
         _uiTimer.Stop();
         if (_currentApproval is not null) { _runtime.Approvals.Resolve(_currentApproval.Id, false); _currentApproval = null; }
         while (_approvalQueue.Count > 0) _runtime.Approvals.Resolve(_approvalQueue.Dequeue().Id, false);
+        if (_currentPrompt is not null) { _runtime.Prompts.Resolve(_currentPrompt.Id, null); _currentPrompt = null; }
+        while (_promptQueue.Count > 0) _runtime.Prompts.Resolve(_promptQueue.Dequeue().Id, null);
     }
 
     protected override void Dispose(bool disposing)
@@ -440,6 +544,7 @@ public sealed class MainForm : Form
             _runtime.Agents.UserFacing -= OnUserFacing;
             _runtime.Agents.AgentUpdated -= OnAgentUpdated;
             _runtime.Approvals.Requested -= OnApprovalRequested;
+            _runtime.Prompts.Requested -= OnPromptRequested;
             _runtime.Bridge.Event -= OnBridgeEvent;
             _runtime.Bridge.Stderr -= OnBridgeStderr;
         }
