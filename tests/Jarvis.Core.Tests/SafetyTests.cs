@@ -201,6 +201,20 @@ public class SafetyTests
         Assert.Equal("call", RiskClassifier.Classify(new PlannedAction { Method = "connector.whatsapp.make_voice_call", Target = "Mom", Risk = "read" }));
         Assert.Equal("delete", RiskClassifier.Classify(new PlannedAction { Method = "memory.forget", Target = "note", Risk = "write" }));
         Assert.Equal("confirm", RiskClassifier.Classify(new PlannedAction { Method = "connector.linear.frobnicate_things", Target = "all", Risk = "write" }));
+        // G connectors: every send*/reply* action is a send; uploads publish; payments spend; creates write; lists read.
+        Assert.Equal("send", RiskClassifier.Classify(new PlannedAction { Method = "connector.whatsapp_business.send_template", Target = "+15550001111", Risk = "write" }));
+        Assert.Equal("send", RiskClassifier.Classify(new PlannedAction { Method = "connector.whatsapp_business.send_media", Target = "+15550001111", Risk = "write" }));
+        Assert.Equal("send", RiskClassifier.Classify(new PlannedAction { Method = "connector.gmail.send_message", Target = "pat", Risk = "write" }));
+        Assert.Equal("send", RiskClassifier.Classify(new PlannedAction { Method = "connector.discord.reply_message", Target = "#ops", Risk = "write" }));
+        Assert.Equal("publish", RiskClassifier.Classify(new PlannedAction { Method = "connector.dropbox.upload_file", Target = "notes.txt", Risk = "write" }));
+        Assert.Equal("publish", RiskClassifier.Classify(new PlannedAction { Method = "connector.linkedin.create_post", Target = "feed", Risk = "write" }));
+        Assert.Equal("publish", RiskClassifier.Classify(new PlannedAction { Method = "connector.x.post_tweet", Target = "timeline", Risk = "write" }));
+        Assert.Equal("spend", RiskClassifier.Classify(new PlannedAction { Method = "connector.stripe.create_payment_link", Target = "price_123", Risk = "write" }));
+        Assert.Equal("spend", RiskClassifier.Classify(new PlannedAction { Method = "connector.paypal.create_order", Target = "cart", Risk = "write" }));
+        Assert.Equal("write", RiskClassifier.Classify(new PlannedAction { Method = "connector.quickbooks.create_invoice", Target = "c1", Risk = "read" })); // an invoice record does not move money
+        Assert.Equal("write", RiskClassifier.Classify(new PlannedAction { Method = "connector.github.create_issue", Target = "octo/demo", Risk = "read" }));
+        Assert.Equal("delete", RiskClassifier.Classify(new PlannedAction { Method = "connector.github.delete_branch", Target = "octo/demo", Risk = "read" }));
+        Assert.Equal("read", RiskClassifier.Classify(new PlannedAction { Method = "connector.gmail.list_messages", Target = "inbox", Risk = "read" }));
         Assert.Equal("read", RiskClassifier.Classify(new PlannedAction { Method = "browser.read", Target = "page", Risk = "read" }));
         // The stricter label wins; an empty or unknown label still needs approval.
         Assert.Equal("delete", RiskClassifier.Stricter("delete", "send"));

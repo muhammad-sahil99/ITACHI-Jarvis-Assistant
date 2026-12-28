@@ -194,10 +194,10 @@ No requirement is fully BLOCKED; the Linux-only limits are listed in `BLOCKERS.m
 
 | ID | Status | Evidence and gap |
 | --- | --- | --- |
-| G1 | PARTIAL | Browser shells (open/read/click/type/takeover) for Gmail, Google Drive, Google Calendar, Outlook web. Gap: no domain actions (read inbox, send, upload, events); Docs, Sheets, OneDrive, Dropbox absent. |
-| G2 | PARTIAL | Slack API (auth.test, conversations list/history, postMessage, read-back verify) and Telegram Bot API (sendMessage, getUpdates, getMe) — "built" against a fake service. Telegram personal and Instagram are browser shells. Gap: Facebook Pages, LinkedIn, X, YouTube, Teams, Discord absent. |
-| G3 | PARTIAL | Notion (search, create page, retrieve, verify) and Trello (member, boards, lists, create card, retrieve, verify) — fake-service tests. Gap: Shopify, WooCommerce, Stripe, PayPal, QuickBooks, HubSpot, Zoho, Salesforce, Asana, Jira, GitHub absent. |
-| G4 | PARTIAL | WhatsApp Web connector: 28-state classifier, QR/sign-in states, connect/observe/send with read-back, Send→Enter fallback, `CallManager`, answer/decline/hang-up, pause/takeover/hand-back/recover, ban warning in docs, code and UI. Gap: no official Business Platform adapter; no media/voice notes/groups/search; call audio is not two-way; live page untested. |
+| G1 | DONE | `connectors/services.py` `RestConnector` + `ServiceSpec`: Gmail (list/read/send), Drive (list/create_folder/upload/download), Calendar (list/create/get event), Docs (create/read/append), Sheets (read/write/append/create), Outlook (mail list/read/send, events), OneDrive (list/upload/download), Dropbox (list/search/metadata/upload/download). Writes verified by read-back; OAuth token from user (no sign-in window); feature switch G1. Tests: `python/tests/test_connectors_g.py` against a stateful fake cloud. Live accounts not tested. |
+| G2 | DONE | Slack and Telegram Bot (earlier `http_api.py`) plus Discord (guilds/channels/send), Teams (teams/channels/send), YouTube (search/video/playlist reads), Facebook Pages (list/create post), LinkedIn (profile/create post), X (post/get/search). Sends and posts verified by read-back; switch G2. Telegram personal and Instagram stay browser shells. Tests: `test_connectors_g.py` (fake cloud). Live accounts not tested. |
+| G3 | DONE | Notion and Trello (earlier) plus Shopify, WooCommerce, Stripe, PayPal (OAuth client-credentials, sandbox option), QuickBooks (SELECT-only query, invoice create), HubSpot, Zoho, Salesforce (SELECT-only SOQL, lead create), Asana, Jira (ADF description), GitHub (repos/issues). Creates verified by read-back; switches G3. Tests: `test_connectors_g.py` (fake cloud). Live accounts not tested. |
+| G4 | PARTIAL | Official WhatsApp Business Cloud API adapter (`whatsapp_business`, switch G4): send_message, send_template, send_media via `POST /{phone_number_id}/messages`; sends are marked **unverifiable** (`state: unknown`) because Cloud API gives no read-back. Personal WhatsApp Web connector unchanged: 28-state classifier, QR states, send with read-back, Send→Enter fallback, `CallManager`, pause/takeover/hand-back/recover. Gap: no webhook server for inbound messages, no media upload/download or template management; personal connector has no media/voice notes/groups/search; call audio is not two-way; live page untested. Tests: `test_connectors_g.py` (fake cloud). |
 
 ### H. Safety and trust
 
@@ -251,7 +251,7 @@ No requirement is fully BLOCKED; the Linux-only limits are listed in `BLOCKERS.m
 
 | Status | Count |
 | --- | --- |
-| DONE | 4 (C1, C4, C5, D1) |
+| DONE | 7 (C1, C4, C5, D1, G1, G2, G3) |
 | PARTIAL | 33 |
 | MISSING | 30 |
 | BLOCKED | 0 |

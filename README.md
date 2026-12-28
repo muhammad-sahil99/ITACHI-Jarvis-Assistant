@@ -40,7 +40,7 @@ Build the zero-setup installer with `powershell -ExecutionPolicy Bypass -File wi
 
 **Browser and desktop.** `automation/browser.py` follows the OpenSky technique: a persistent Playwright profile per site/session, multiple tabs with per-tab locks, real pointer movement along curved paths with reading pauses, natural key timing, and a CDP isolated "control world" locator that checks the right control before dispatching a click. `browser.dom_click` is the OpenSky-style commit fallback. `automation/desktop_win.py` is a Win32 ctypes driver (foreground window, SendInput, cursor confinement, GDI screenshots) for a worker desktop. Virtual-desktop isolation is implemented as an isolated browser profile plus a separate desktop/session target for desktop input — full Windows virtual desktop creation is not automated.
 
-**Connectors.** WhatsApp is first and browser-driven (beta). Slack, Notion, Linear, Trello and Telegram Bot use the user's own tokens through the API layer (logic tested against fake services, not live accounts). Gmail, Drive, Google Calendar, Outlook, Instagram and personal Telegram are browser-page **shells** only. Details and limits: [docs/CONNECTORS.md](docs/CONNECTORS.md).
+**Connectors.** WhatsApp is first and browser-driven (beta). Slack, Notion, Linear, Trello and Telegram Bot use the user's own tokens through the API layer (logic tested against fake services, not live accounts). Group G adds 26 API connectors behind switches G1–G4: Gmail, Drive, Calendar, Docs, Sheets, Outlook, OneDrive, Dropbox (G1); Discord, Teams, YouTube, Facebook Pages, LinkedIn, X (G2); Shopify, WooCommerce, Stripe, PayPal, QuickBooks, HubSpot, Zoho, Salesforce, Asana, Jira, GitHub (G3); WhatsApp Business Cloud API (G4). Writes are verified by read-back; sends with no read-back (WhatsApp Business, Telegram Bot) are reported as unknown. Tokens are pasted by the user (no OAuth sign-in window yet). Instagram and personal Telegram are browser-page **shells** only. Details and limits: [docs/CONNECTORS.md](docs/CONNECTORS.md).
 
 ## Tests and checks run in this workspace (Linux)
 
@@ -60,6 +60,7 @@ The C# tests cover the harness ladder/no-repeat/policy/lease logic, memory actio
 - Personal WhatsApp has no official full-control API. The browser connector is beta, can break when WhatsApp changes its page, and can trigger account limits; no stealth or anti-bot evasion is attempted.
 - Automatic two-way call audio routing is **not** built. `CallManager` classifies call states, can start/answer/end/decline via browser controls, and voice prompts use neural OpenAI TTS when available; it cannot hold a real conversation on the line.
 - Browser "human-like" means curved motion, varied timing and read-before-click. It is not a guarantee of passing bot checks.
-- Gmail/Drive/Calendar/Outlook/Instagram/personal Telegram connectors are shells; only generic page open/read/click/type + manual takeover exist.
+- Instagram and personal Telegram connectors are shells; only generic page open/read/click/type + manual takeover exist.
+- All API connectors (Slack, Notion, Linear, Trello, Telegram Bot and the 26 group G connectors) are tested only against fake services here. No live account, token or OAuth sign-in window was used or built; the user pastes an access token or key, and short-lived tokens must be replaced by hand (PayPal refreshes itself).
 - No Windows virtual-desktop API orchestration beyond the isolated browser profile and worker desktop target.
 - Installer is unsigned; SmartScreen may warn. Code signing is not set up.

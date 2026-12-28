@@ -8,7 +8,8 @@ internal sealed class ConnectorsView : UserControl
 {
     private sealed record ConnectorRow(
         string Id, string Name, string Build, string State, string Mode, string Transport, string Detail,
-        bool RequiresUser, string LastError, string Account, List<string> Capabilities, List<string> Missing);
+        bool RequiresUser, string LastError, string Account, List<string> Capabilities, List<string> Missing,
+        string AuthHelp, List<string> CredFields);
 
     private readonly AppRuntime _runtime;
     private readonly Action<string, string> _log;
@@ -18,6 +19,7 @@ internal sealed class ConnectorsView : UserControl
     private readonly RichTextBox _result = new();
     private readonly TextBox _token = new() { PlaceholderText = "token / bot token / OAuth token", UseSystemPasswordChar = true };
     private readonly TextBox _key = new() { PlaceholderText = "Trello key (optional)", UseSystemPasswordChar = true };
+    private readonly TextBox _extra = new() { PlaceholderText = "extra fields: key=value, key=value (e.g. shop=my-store, sandbox=1)" };
     private readonly GlowButton _refresh;
     private List<ConnectorRow> _rows = new();
     private bool _busy;
@@ -91,7 +93,10 @@ internal sealed class ConnectorsView : UserControl
         creds.Controls.Add(Theme.MakeLabel("TRELLO KEY", Theme.SmallBold, Theme.Muted));
         _key.Width = 130; _key.BackColor = Theme.PanelAlt; _key.ForeColor = Theme.Text; _key.BorderStyle = BorderStyle.FixedSingle; _key.Font = Theme.Base; _key.Margin = new Padding(0, 2, 10, 0);
         creds.Controls.Add(_key);
-        creds.Controls.Add(Theme.MakeLabel("Slack / Notion / Linear / Telegram: paste token, then Connect. Trello: key + token. WhatsApp and browser sites: no token; press Connect.", Theme.Small, Theme.Dim));
+        creds.Controls.Add(Theme.MakeLabel("EXTRA", Theme.SmallBold, Theme.Muted));
+        _extra.Width = 240; _extra.BackColor = Theme.PanelAlt; _extra.ForeColor = Theme.Text; _extra.BorderStyle = BorderStyle.FixedSingle; _extra.Font = Theme.Base; _extra.Margin = new Padding(0, 2, 10, 0);
+        creds.Controls.Add(_extra);
+        creds.Controls.Add(Theme.MakeLabel("Token goes in TOKEN. Other fields as key=value (comma separated). Select a row to see its fields and help. WhatsApp and browser sites: no token; press Connect.", Theme.Small, Theme.Dim));
 
         var resultCard = new CardPanel { Dock = DockStyle.Fill, Padding = new Padding(8), Margin = new Padding(0) };
         _result.Dock = DockStyle.Fill;
@@ -127,6 +132,14 @@ internal sealed class ConnectorsView : UserControl
         string id = SelectedId();
         if (id == "trello") args["key"] = _key.Text.Trim();
         args["token"] = _token.Text.Trim();
+        // Extra credential fields, e.g. "shop=my-store, sandbox=1". Values stay in memory until Connect sends them.
+        foreach (var pair in _extra.Text.Split(new[] { ',', ';', '\n' }, StringSplitOptions.RemoveEmptyEntries))
+        {
+            int eq = pair.IndexOf('=');
+            if (eq <= 0) continue;
+            string k = pair[..eq].Trim();
+            if (k.Length > 0) args[k] = pair[(eq + 1)..].Trim();
+        }
         return new Dictionary<string, object?> { ["connector_id"] = id, ["args"] = args };
     }
 
@@ -134,6 +147,8 @@ internal sealed class ConnectorsView : UserControl
     private static bool Flag(JsonElement e, string name) => e.ValueKind == JsonValueKind.Object && e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.True;
     private static List<string> Strings(JsonElement e, string name) => e.ValueKind == JsonValueKind.Object && e.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Array
         ? v.EnumerateArray().Where(x => x.ValueKind == JsonValueKind.String).Select(x => x.GetString() ?? "").ToList() : new();
+    private static string ExtraStr(JsonElement e, string name) => e.ValueKind == JsonValueKind.Object && e.TryGetProperty("extra", out var x) && x.ValueKind == JsonValueKind.Object ? Str(x, name) : "";
+    private static List<string> ExtraStrings(JsonElement e, string name) => e.ValueKind == JsonValueKind.Object && e.TryGetProperty("extra", out var x) && x.ValueKind == JsonValueKind.Object ? Strings(x, name) : new();
 
     private async Task RefreshListAsync(bool force = false)
     {
@@ -146,7 +161,7 @@ internal sealed class ConnectorsView : UserControl
             if (data.ValueKind == JsonValueKind.Array)
             {
                 foreach (var c in data.EnumerateArray())
-                    rows.Add(new ConnectorRow(Str(c, "id"), Str(c, "name"), Str(c, "build_level"), Str(c, "state"), Str(c, "mode"), Str(c, "transport"), Str(c, "detail"), Flag(c, "requires_user"), Str(c, "last_error"), Str(c, "account"), Strings(c, "capabilities"), Strings(c, "missing")));
+                    rows.Add(new ConnectorRow(Str(c, "id"), Str(c, "name"), Str(c, "build_level"), Str(c, "state"), Str(c, "mode"), Str(c, "transport"), Str(c, "detail"), Flag(c, "requires_user"), Str(c, "last_error"), Str(c, "account"), Strings(c, "capabilities"), Strings(c, "missing"), ExtraStr(c, "auth_help"), ExtraStrings(c, "cred_fields")));
             }
             _rows = rows;
             _grid.SuspendLayout();
@@ -185,6 +200,8 @@ internal sealed class ConnectorsView : UserControl
             $"{row.Detail}\r\n" +
             (row.LastError.Length > 0 ? $"last error: {row.LastError}\r\n" : "") +
             $"can: {string.Join(", ", row.Capabilities)}\r\n" +
+            (row.CredFields.Count > 0 ? $"fields: {string.Join(", ", row.CredFields)}\r\n" : "") +
+            (row.AuthHelp.Length > 0 ? $"how: {row.AuthHelp}\r\n" : "") +
             $"missing: {string.Join(", ", row.Missing)}";
     }
 
@@ -198,7 +215,7 @@ internal sealed class ConnectorsView : UserControl
         try
         {
             var data = await call();
-            if (action == "connect") { _token.Clear(); _key.Clear(); }
+            if (action == "connect") { _token.Clear(); _key.Clear(); _extra.Clear(); }
             _result.Text = $"{id}.{action} OK\r\n" + JsonSerializer.Serialize(data, new JsonSerializerOptions { WriteIndented = true });
             _log("connector", $"{id}.{action} completed.");
             _status($"{id}: {action} completed.");

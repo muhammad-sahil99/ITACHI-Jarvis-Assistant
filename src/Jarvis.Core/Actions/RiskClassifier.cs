@@ -62,7 +62,8 @@ public static class RiskClassifier
         if (m.StartsWith("connector.", StringComparison.Ordinal))
         {
             string action = m.Split('.').Last();
-            if (action is "send_message" or "send" or "post_message" or "reply" or "reply_message" or "send_email" or "send_reply" or "send_file")
+            // Any send_*/reply_* action (send_message, send_email, send_template, send_media, send_reply, ...) sends content.
+            if (action.StartsWith("send", StringComparison.Ordinal) || action.StartsWith("reply", StringComparison.Ordinal) || action == "post_message")
             {
                 if (m == "connector.whatsapp.send_message" && Truthy(args, "draft_only"))
                     return ("write", "draft only: the text is typed, not sent");

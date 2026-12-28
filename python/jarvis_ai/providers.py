@@ -31,6 +31,13 @@ class HttpResponse:
     raw: bytes = b""
 
 
+@dataclass
+class RawBody:
+    """A non-JSON request body (multipart upload, form post, binary PUT)."""
+    data: bytes
+    content_type: str = "application/octet-stream"
+
+
 class ProviderError(Exception):
     def __init__(self, code: str, message: str, status: int = 0, headers: dict[str, str] | None = None, retry_after: float | None = None):
         super().__init__(message)
@@ -51,7 +58,10 @@ class UrllibTransport(HttpTransport):
         data = None
         hdrs = {"Accept": "application/json", "User-Agent": "Jarvis-Desktop/0.1"}
         hdrs.update(headers or {})
-        if json_body is not None:
+        if isinstance(json_body, RawBody):
+            data = json_body.data
+            hdrs.setdefault("Content-Type", json_body.content_type)
+        elif json_body is not None:
             data = json.dumps(json_body).encode("utf-8")
             hdrs.setdefault("Content-Type", "application/json")
         req = urllib.request.Request(url, data=data, headers=hdrs, method=method.upper())

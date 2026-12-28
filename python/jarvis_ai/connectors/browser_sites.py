@@ -117,8 +117,4 @@ class BrowserSiteConnector(Connector):
 BROWSER_SITES = [
     ("telegram_personal", "Telegram (personal, browser)", "https://web.telegram.org/", ["open_chat_by_name", "send_message_by_name"], ["scheduled sends, calls, channels admin"]),
     ("instagram", "Instagram", "https://www.instagram.com/direct/inbox/", [], ["send DM", "posts", "comments", "calls"]),
-    ("gmail", "Gmail", "https://mail.google.com/", [], ["read inbox as data", "send email", "search email", "labels", "attachments"]),
-    ("drive", "Google Drive", "https://drive.google.com/", [], ["search files", "upload", "download", "share"]),
-    ("calendar", "Google Calendar", "https://calendar.google.com/", [], ["list events", "create event", "move event", "invite guests"]),
-    ("outlook", "Outlook", "https://outlook.office.com/mail/", [], ["read mail as data", "send email", "calendar events"]),
 ]

@@ -89,6 +89,7 @@ class Dispatcher:
         self.connectors = ConnectorRegistry(
             self.automation, self.voice, self.home, emit=self.emit, transport=transport,
             vault=self.vault, use_vault=lambda: self._features().is_enabled("H5"),
+            features=lambda fid: self._features().is_enabled(fid),
         )
         self.started_at = time.time()
         self._routes = {

@@ -1,6 +1,7 @@
 """API-backed connectors. These use the user's own tokens; none are built in.
 
 Covered here: Slack, Notion, Linear, Trello, Telegram Bot API.
+The wider API connector set (Google, Microsoft, chat, business services) lives in services.py.
 """
 from __future__ import annotations
 
@@ -8,7 +9,7 @@ import json
 import urllib.parse
 from typing import Any
 
-from ..providers import HttpTransport, ProviderError, UrllibTransport
+from ..providers import HttpTransport, HttpResponse, ProviderError, UrllibTransport
 from .base import Connector, ConnectorError, ConnectorStatus
 
 
@@ -22,7 +23,8 @@ class ApiConnector(Connector):
         self.http = transport or UrllibTransport()
         self._creds: dict[str, Any] = {}
 
-    def _call(self, method: str, url: str, *, headers: dict[str, str] | None = None, body: Any = None, timeout: float = 30.0) -> Any:
+    def _request(self, method: str, url: str, *, headers: dict[str, str] | None = None, body: Any = None, timeout: float = 30.0) -> HttpResponse:
+        """One HTTP call with honest error mapping. Returns the full response (status, headers, payload, bytes)."""
         try:
             resp = self.http.request(method, url, headers=headers or {}, json_body=body, timeout=timeout)
         except ProviderError as exc:
@@ -33,6 +35,10 @@ class ApiConnector(Connector):
                 msg = str(resp.payload.get("error") or resp.payload.get("message") or resp.payload.get("ok") or "")
                 if isinstance(resp.payload.get("error"), dict):
                     msg = str(resp.payload["error"].get("message") or "")
+                if isinstance(resp.payload.get("error"), list) and resp.payload["error"]:
+                    first = resp.payload["error"][0]
+                    if isinstance(first, dict):
+                        msg = str(first.get("message") or msg)
             if resp.status in (401, 403):
                 code, detail = "needs_auth", "The service rejected the credential. Reconnect it."
             elif resp.status == 429:
@@ -40,7 +46,10 @@ class ApiConnector(Connector):
             else:
                 code, detail = "api_error", (msg or f"The service returned status {resp.status}.")[:240]
             raise ConnectorError(code, detail, state="needs_auth" if code == "auth" else self._state)
-        return resp.payload
+        return resp
+
+    def _call(self, method: str, url: str, *, headers: dict[str, str] | None = None, body: Any = None, timeout: float = 30.0) -> Any:
+        return self._request(method, url, headers=headers, body=body, timeout=timeout).payload
 
     def _need(self, *names: str) -> None:
         missing = [n for n in names if not str(self._creds.get(n) or "").strip()]

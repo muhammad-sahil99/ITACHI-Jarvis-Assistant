@@ -378,7 +378,12 @@ class RegistryTests(unittest.TestCase):
         self.assertEqual(items["linear"]["build_level"], "built")
         self.assertEqual(items["trello"]["build_level"], "built")
         self.assertEqual(items["instagram"]["build_level"], "shell")
-        self.assertIn("send email", " ".join(items["gmail"]["missing"]))
+        # G1: Gmail/Drive/Calendar/Outlook are API connectors now; browser shells stay for Instagram and personal Telegram.
+        self.assertEqual(items["gmail"]["build_level"], "built")
+        self.assertEqual(items["gmail"]["transport"], "api")
+        self.assertIn("send_message", items["gmail"]["capabilities"])
+        self.assertNotIn("send email", " ".join(items["gmail"]["missing"]))
+        self.assertEqual(items["telegram_personal"]["build_level"], "shell")
         self.assertTrue(items["whatsapp"]["extra"]["call"]["state"] == "idle")
 
     def test_api_credentials_are_saved_protected_and_restored(self):

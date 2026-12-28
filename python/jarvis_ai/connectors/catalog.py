@@ -2,13 +2,14 @@
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from ..automation.service import AutomationService
 from .base import Connector, ConnectorError, ConnectorStatus
 from .browser_sites import BROWSER_SITES, BrowserSiteConnector
 from .http_api import LinearConnector, NotionConnector, SlackConnector, TelegramBotConnector, TrelloConnector
 from .secrets import SecretStore
+from .services import build_services
 from .whatsapp import WhatsAppConnector
 
 # Order is the order shown to the user. "build_level" is deliberately blunt:
@@ -16,16 +17,31 @@ from .whatsapp import WhatsAppConnector
 # claim of live-account testing. beta = UI automation, needs live testing.
 # shell = browser page only. planned = not present.
 CONNECTOR_ORDER = [
-    "whatsapp", "telegram", "telegram_personal", "instagram", "gmail", "drive",
-    "calendar", "slack", "notion", "outlook", "linear", "trello",
+    "whatsapp", "telegram", "telegram_personal", "instagram",
+    "slack", "notion", "linear", "trello",
+    # G1: Google Workspace, Microsoft 365, Dropbox
+    "gmail", "drive", "calendar", "gdocs", "gsheets", "outlook", "onedrive", "dropbox",
+    # G2: chat and social
+    "discord", "teams", "youtube", "facebook", "linkedin", "x",
+    # G3: business services
+    "shopify", "woocommerce", "stripe", "paypal", "quickbooks", "hubspot", "zoho", "salesforce", "asana", "jira", "github",
+    # G4: official WhatsApp Business Cloud API (separate from personal WhatsApp)
+    "whatsapp_business",
 ]
+
+# Credential fields for the older API connectors; the G services carry their own list.
+_LEGACY_CRED_FIELDS = {
+    "slack": ("token",), "notion": ("token",), "linear": ("token",), "trello": ("key", "token"), "telegram": ("token",),
+}
 
 
 class ConnectorRegistry:
-    def __init__(self, automation: AutomationService, voice: Any, home: Path | str, emit=None, transport=None, vault: Any = None, use_vault: Any = None):
+    def __init__(self, automation: AutomationService, voice: Any, home: Path | str, emit=None, transport=None, vault: Any = None,
+                 use_vault: Any = None, features: Callable[[str], bool] | None = None):
         self.automation = automation
         self.voice = voice
         self.emit = emit or (lambda _n, _d: None)
+        self.features = features or (lambda _fid: True)
         self.secrets = SecretStore(Path(home) / "connector-secrets.json", vault=vault, use_vault=use_vault)
         self.whatsapp = WhatsAppConnector(automation, voice, emit=self.emit, headless=False)
         self.api: dict[str, Connector] = {
@@ -34,6 +50,7 @@ class ConnectorRegistry:
             "linear": LinearConnector(transport),
             "trello": TrelloConnector(transport),
             "telegram": TelegramBotConnector(transport),
+            **build_services(transport=transport, features=self.features),
         }
         self.browser: dict[str, Connector] = {
             cid: BrowserSiteConnector(automation, id=cid, name=name, url=url, capabilities=caps, missing=missing, emit=self.emit)
@@ -51,6 +68,8 @@ class ConnectorRegistry:
             try:
                 conn.connect(creds)
             except ConnectorError as exc:
+                if exc.code == "feature_disabled":
+                    continue  # keep the saved credential; the connector stays disconnected while its switch is off
                 with conn._lock:
                     conn._state = "needs_auth" if exc.code in ("auth", "needs_auth") else "error"
                     conn._detail = exc.message
@@ -81,9 +100,7 @@ class ConnectorRegistry:
         conn = self.get(connector_id)
         status = conn.connect(args)
         if connector_id in self.api and status.state == "ready":
-            cred_fields = {
-                "slack": ("token",), "notion": ("token",), "linear": ("token",), "trello": ("key", "token"), "telegram": ("token",),
-            }.get(connector_id, ())
+            cred_fields = getattr(conn, "cred_fields", None) or _LEGACY_CRED_FIELDS.get(connector_id, ())
             creds = {k: str(args.get(k) or "").strip() for k in cred_fields if str(args.get(k) or "").strip()}
             if creds:
                 self.secrets.set(connector_id, creds)
