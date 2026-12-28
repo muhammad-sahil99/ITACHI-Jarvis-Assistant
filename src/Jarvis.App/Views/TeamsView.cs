@@ -74,7 +74,7 @@ internal sealed class TeamsView : UserControl
         {
             lock (team.SyncRoot)
             {
-                var tasks = team.Tasks.Select(t => new TeamTask { Id = t.Id, Title = t.Title, AssignedTo = t.AssignedTo, AssignedBy = t.AssignedBy, Status = t.Status, Result = t.Result, UpdatedAt = t.UpdatedAt }).ToList();
+                var tasks = team.Tasks.Select(t => new TeamTask { Id = t.Id, Title = t.Title, AssignedTo = t.AssignedTo, AssignedBy = t.AssignedBy, Status = t.Status, Result = t.Result, Goal = t.Goal, DependsOn = new List<string>(t.DependsOn), UpdatedAt = t.UpdatedAt }).ToList();
                 rows.Add(new TeamRow(team.Id, team.Goal, team.Leader, team.Status, string.Join(", ", team.Members), tasks.Count(t => t.Status == TeamTaskStatus.Done), tasks.Count, tasks));
             }
         }
@@ -104,9 +104,14 @@ internal sealed class TeamsView : UserControl
         string? id = _teams.SelectedRows[0].Cells["id"].Value?.ToString();
         var row = _rows.FirstOrDefault(r => r.Id == id);
         if (row is null) return;
-        foreach (var task in row.Tasks.OrderBy(t => t.AssignedBy == "Chef" ? 0 : 1).ThenBy(t => t.Title))
+        var byId = row.Tasks.ToDictionary(t => t.Id, t => t.Title, StringComparer.OrdinalIgnoreCase);
+        foreach (var task in TeamSchedule.Order(row.Tasks))
         {
-            int index = _tasks.Rows.Add(task.Title, task.AssignedTo, task.AssignedBy, task.Status.ToString(), task.Result ?? (task.Status == TeamTaskStatus.Blocked ? "Blocked — helper asked; see the agent's Waiting on field." : "—"));
+            string waitingOn = task.DependsOn.Count == 0 ? "" : "Waiting for: " + string.Join(", ", task.DependsOn.Select(id => byId.TryGetValue(id, out var title) ? title : id)) + ".";
+            string fallback = task.Status == TeamTaskStatus.Blocked
+                ? "Blocked — helper asked; see the agent's Waiting on field."
+                : (task.Status == TeamTaskStatus.Pending && waitingOn.Length > 0 ? waitingOn : (task.DependsOn.Count > 0 ? "After: " + string.Join(", ", task.DependsOn.Select(id => byId.TryGetValue(id, out var title) ? title : id)) : "—"));
+            int index = _tasks.Rows.Add(task.Title, task.AssignedTo, task.AssignedBy, task.Status.ToString(), string.IsNullOrWhiteSpace(task.Result) ? fallback : task.Result);
             _tasks.Rows[index].Cells["status"].Style.ForeColor = task.Status switch
             {
                 TeamTaskStatus.Done => Theme.Green, TeamTaskStatus.Blocked => Theme.Red, TeamTaskStatus.InProgress => Theme.Amber, _ => Theme.Muted,

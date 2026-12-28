@@ -67,6 +67,10 @@ public class CoreFeatureTests
         Assert.True(new FeatureFlags().IsEnabled("A7"));
         Assert.True(new FeatureFlags().IsEnabled("E2"));
         Assert.True(new FeatureFlags().IsEnabled("E6"));
+        Assert.True(new FeatureFlags().IsEnabled("C2"));
+        Assert.True(new FeatureFlags().IsEnabled("C3"));
+        Assert.True(new FeatureFlags().IsEnabled("C6"));
+        Assert.True(new FeatureFlags().IsEnabled("D4"));
         Assert.False(Flags("A8").IsEnabled("A8"));
     }
 
@@ -89,6 +93,8 @@ public class CoreFeatureTests
     [InlineData("desktop.launch", "write")]
     [InlineData("browser.screenshot", "read")]
     [InlineData("ai.vision", "read")]
+    [InlineData("web.search", "read")]
+    [InlineData("web.fetch", "read")]
     public void A_risk_classifier_covers_new_methods(string method, string expected)
     {
         var args = new Dictionary<string, object?> { ["action"] = method.StartsWith("office.access") ? "query" : method.StartsWith("office.outlook") ? "draft" : "create" };

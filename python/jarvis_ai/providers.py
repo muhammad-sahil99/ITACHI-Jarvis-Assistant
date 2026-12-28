@@ -16,6 +16,7 @@ from typing import Any, Callable
 
 from .config import ConfigStore, key_hint, redact
 from .quota import QuotaTracker, number
+from .quota_manager import QuotaManager
 
 ANTHROPIC_VERSION = "2023-06-01"
 SUPPORTED_IMAGE_MIMES = ("image/png", "image/jpeg", "image/webp", "image/gif")
@@ -27,6 +28,7 @@ class HttpResponse:
     headers: dict[str, str]
     payload: Any
     text: str
+    raw: bytes = b""
 
 
 class ProviderError(Exception):
@@ -69,7 +71,7 @@ class UrllibTransport(HttpTransport):
             payload = json.loads(text) if text.strip() else None
         except ValueError:
             payload = None
-        return HttpResponse(status, h, payload, text)
+        return HttpResponse(status, h, payload, text, raw)
 
 
 def _clean_error_message(payload: Any, text: str, keys: list[str]) -> str:
@@ -164,14 +166,18 @@ class KeyPool:
 
 
 class ProviderService:
-    def __init__(self, store: ConfigStore, transport: HttpTransport | None = None, tracker: QuotaTracker | None = None, clock: Callable[[], float] = time.time, emit: Callable[[str, dict[str, Any]], None] | None = None):
+    def __init__(self, store: ConfigStore, transport: HttpTransport | None = None, tracker: QuotaTracker | None = None, clock: Callable[[], float] = time.time,
+                 emit: Callable[[str, dict[str, Any]], None] | None = None, features: Callable[[str], bool] | None = None):
         self.store = store
         self.transport = transport or UrllibTransport()
         self.tracker = tracker or QuotaTracker(store.home / "quota_state.json", clock=clock)
         self.clock = clock
         self.emit = emit or (lambda _name, _data: None)
+        self.features = features or (lambda _fid: True)
         self.config = self.store.load()
         self.keys = KeyPool(self.tracker)
+        # D3: the dedicated quota manager runs the attempt ladder.
+        self.manager = QuotaManager(self.tracker, clock=clock, emit=self.emit, features=self.features)
 
     # ---------- configuration ----------
     def reload(self) -> dict[str, Any]:
@@ -235,6 +241,88 @@ class ProviderService:
             p["keys"].append({"id": uuid.uuid4().hex[:8], "value": value, "label": (label or "").strip()[:60]})
             self.config = self.store.save(self.config)
             self.emit("providers.keys", {"provider_id": p["id"], "count": len(p["keys"])})
+        return redact(self.config)
+
+    def set_key_limits(self, provider_id: str, key_id: str, limits: dict[str, Any] | None) -> dict[str, Any]:
+        """D2: per-key manual limits. Empty limits remove them; managed quotas ignore limits at run time."""
+        p = self._provider(provider_id)
+        key = next((k for k in p.get("keys") or [] if str(k.get("id")) == str(key_id)), None)
+        if key is None:
+            raise ProviderError("unknown_key", f"No key '{key_id}' for provider {p['id']}.")
+        if limits is None or limits == {}:
+            key.pop("limits", None)
+        else:
+            if not isinstance(limits, dict):
+                raise ProviderError("bad_request", "limits must be an object with rpm, rpd, tpm, requests or tokens.")
+            allowed = {"rpm", "rpd", "tpm", "requests", "tokens"}
+            unknown = [str(k) for k in limits if k not in allowed]
+            if unknown:
+                raise ProviderError("bad_request", "Unknown limit name(s): " + ", ".join(unknown) + ". Use rpm, rpd, tpm, requests or tokens.")
+            clean: dict[str, int] = {}
+            for name in ("rpm", "rpd", "tpm", "requests", "tokens"):
+                if limits.get(name) is None:
+                    continue
+                try:
+                    value = int(limits[name])
+                except (TypeError, ValueError) as exc:
+                    raise ProviderError("bad_request", f"{name} must be a whole number.") from exc
+                if value < 0 or value > 100_000_000:
+                    raise ProviderError("bad_request", f"{name} is out of range.")
+                clean[name] = value
+            if clean:
+                key["limits"] = clean
+            else:
+                key.pop("limits", None)
+        self.config = self.store.save(self.config)
+        self.emit("providers.keys", {"provider_id": p["id"], "count": len(p["keys"])})
+        return redact(self.config)
+
+    def set_routing(self, patch: dict[str, Any]) -> dict[str, Any]:
+        """D4: user routing settings: per-purpose/role model preferences and difficulty routing."""
+        if not isinstance(patch, dict):
+            raise ProviderError("bad_request", "routing must be an object.")
+        routing = self.config.setdefault("routing", {})
+        allowed = {"allow_paid", "max_attempts", "default_purpose", "model_preferences", "difficulty"}
+        for name, value in patch.items():
+            if name not in allowed:
+                raise ProviderError("bad_request", f"Unknown routing setting: {name}")
+            if name == "allow_paid":
+                routing[name] = bool(value)
+            elif name == "max_attempts":
+                try:
+                    routing[name] = max(1, min(12, int(value)))
+                except (TypeError, ValueError) as exc:
+                    raise ProviderError("bad_request", "max_attempts must be a whole number.") from exc
+            elif name == "default_purpose":
+                routing[name] = str(value or "chef").strip().lower()[:40] or "chef"
+            elif name == "model_preferences":
+                if not isinstance(value, dict):
+                    raise ProviderError("bad_request", "model_preferences must be an object: purpose or role -> model name.")
+                prefs: dict[str, str] = {}
+                for purpose, model in value.items():
+                    key_name = str(purpose or "").strip().lower()[:40]
+                    if not key_name or model in (None, ""):
+                        continue
+                    prefs[key_name] = str(model).strip()[:120]
+                routing[name] = prefs
+            elif name == "difficulty":
+                if not isinstance(value, dict):
+                    raise ProviderError("bad_request", "difficulty must be an object.")
+                cfg = dict(routing.get("difficulty") or {})
+                if "enabled" in value:
+                    cfg["enabled"] = bool(value["enabled"])
+                for num in ("easy_max_tokens", "easy_max_chars"):
+                    if num in value:
+                        try:
+                            cfg[num] = max(20, int(value[num]))
+                        except (TypeError, ValueError) as exc:
+                            raise ProviderError("bad_request", f"{num} must be a whole number.") from exc
+                if "hard_keywords" in value:
+                    if not isinstance(value["hard_keywords"], list):
+                        raise ProviderError("bad_request", "hard_keywords must be a list of words.")
+                    cfg["hard_keywords"] = [str(w)[:40] for w in value["hard_keywords"] if str(w).strip()][:60]
+                routing[name] = cfg
+        self.config = self.store.save(self.config)
         return redact(self.config)
 
     def remove_key(self, provider_id: str, key_id: str) -> dict[str, Any]:
@@ -327,13 +415,55 @@ class ProviderService:
             "output_per_million": float(raw.get("output_per_million", 0.0) or 0.0),
         }
 
-    def candidates(self, params: dict[str, Any]) -> list[dict[str, Any]]:
+    HARD_WORDS = (
+        "step by step", "plan", "analy", "debug", "architecture", "refactor", "design", "compare", "research", "investigate",
+        "implement", "why ", "explain in detail", "prove", "optimi", "strategy", "write code", "build a", "trade-off", "migrate",
+    )
+
+    def difficulty(self, params: dict[str, Any]) -> str:
+        """D4: easy or hard for this request. An explicit hint wins; otherwise a simple text heuristic."""
+        asked = str(params.get("difficulty") or "").strip().lower()
+        if asked in ("easy", "hard"):
+            return asked
+        routing = self.config.get("routing") or {}
+        cfg = routing.get("difficulty") or {}
+        if cfg.get("enabled") is False:
+            return ""
+        if (params.get("needs") or {}).get("vision"):
+            return "hard"
+        easy_tokens = int(cfg.get("easy_max_tokens", 350))
+        easy_chars = int(cfg.get("easy_max_chars", 1200))
+        keywords = cfg.get("hard_keywords") or self.HARD_WORDS
+        chars = 0
+        user_turns = 0
+        user_texts: list[str] = []
+        for m in params.get("messages") or []:
+            if not isinstance(m, dict) or m.get("role") == "system":
+                continue  # the tool guide is long for every turn and says nothing about difficulty
+            content = m.get("content")
+            text = content if isinstance(content, str) else str(content or "")
+            chars += len(text)
+            if m.get("role") == "user":
+                user_turns += 1
+                user_texts.append(text)
+        user_text = " ".join(user_texts).lower()
+        if any(str(word).lower() in user_text for word in keywords):
+            return "hard"
+        if chars // 4 > easy_tokens or user_turns > 4 or len(user_text) > easy_chars:
+            return "hard"
+        return "easy"
+
+    def candidates(self, params: dict[str, Any], difficulty: str | None = None) -> list[dict[str, Any]]:
         needs = params.get("needs") or {}
-        purpose = str(params.get("purpose") or "chef")
+        purpose = str(params.get("purpose") or "chef").strip().lower()
         routing = self.config.get("routing") or {}
         wanted_model = params.get("model")
         wanted_provider = str(params.get("provider_id") or "").strip().lower()
-        preferred = (routing.get("model_preferences") or {}).get(purpose)
+        if difficulty is None:
+            difficulty = self.difficulty(params) if self.features("D4") else ""
+        prefs = routing.get("model_preferences") or {}
+        preferred = prefs.get(purpose)
+        class_preferred = prefs.get(difficulty) if difficulty else None
         prompt_tokens = _estimate_tokens(params.get("messages") or [])
         max_tokens = int(params.get("max_tokens") or 1024)
         allow_paid = routing.get("allow_paid", True)
@@ -365,6 +495,8 @@ class ProviderService:
                         bonus += 500
                     if preferred and model == preferred:
                         bonus += 300
+                    if class_preferred and model == class_preferred:
+                        bonus += 200
                     # Managed provider goes first, then user priority. Quota health
                     # and latency break ties, so exhausted models move aside.
                     out.append({
@@ -388,84 +520,19 @@ class ProviderService:
             needs = dict(params.get("needs") or {})
             needs["vision"] = True
             params["needs"] = needs
-        candidates = self.candidates(params)
+        difficulty = self.difficulty(params) if self.features("D4") else ""
+        candidates = self.candidates(params, difficulty=difficulty)
         if not candidates:
             ready = [p for p in self.config["providers"] if p.get("enabled") and (p.get("keys") or not p.get("requires_key", True)) and p.get("models")]
             if not ready:
                 raise ProviderError("no_provider", "No model provider is ready. Open Models and add a provider key or freellmapi URL.")
             raise ProviderError("no_route", "No provider with quota and the needed model capability is available. Check Models and Usage, or wait for a quota reset.")
-        max_attempts = min(len(candidates), max(1, int((self.config.get("routing") or {}).get("max_attempts", 4))))
-        last_error: ProviderError | None = None
-        attempts: list[dict[str, Any]] = []
-        for cand in candidates[:max_attempts]:
-            p: dict[str, Any] = cand["provider"]
-            model: str = cand["model"]
-            key: dict[str, Any] = cand["key"]
-            kid = str(key.get("id", "__none__"))
-            self.tracker.begin(p["id"], kid)
-            started = time.perf_counter()
-            try:
-                result = self._call(p, key, model, messages, params)
-            except ProviderError as exc:
-                last_error = exc
-                delay = self._cooldown_for(exc, p)
-                if exc.code == "rate_limit":
-                    self.tracker.record_failure(p["id"], kid, model, "rate_limit", delay or exc.retry_after or 60)
-                elif exc.code in ("quota", "auth", "model_unavailable"):
-                    self.tracker.record_failure(p["id"], kid, model, exc.code, delay)
-                elif exc.code in ("network", "server", "timeout"):
-                    self.tracker.record_failure(p["id"], kid, model, exc.code, delay)
-                else:
-                    # Bad prompt or unsupported request: another provider will not fix it.
-                    self.tracker.record_failure(p["id"], kid, model, exc.code, 0)
-                    if exc.code in ("bad_request", "cancelled"):
-                        raise
-                if exc.code == "model_unavailable":
-                    self.tracker.cooldown_model(p["id"], model, 300, "model unavailable")
-                attempts.append({"provider_id": p["id"], "model": model, "key_id": kid, "ok": False, "error": exc.code, "status": exc.status})
-                self.emit("providers.fallback", {"from": p["id"], "model": model, "code": exc.code, "next": len(attempts) < max_attempts})
-                continue
-            latency = time.perf_counter() - started
-            usage = result.get("usage") or {}
-            in_tok = int(usage.get("input_tokens") or 0)
-            out_tok = int(usage.get("output_tokens") or 0)
-            info = self.model_info(p, model)
-            cost = (in_tok * info["input_per_million"] + out_tok * info["output_per_million"]) / 1_000_000.0
-            self.tracker.record_success(p["id"], kid, model, in_tok, out_tok, cost, latency)
-            attempts.append({"provider_id": p["id"], "model": model, "key_id": kid, "ok": True})
-            response = {
-                "content": result.get("content", ""),
-                "provider_id": p["id"],
-                "provider": p.get("label") or p["id"],
-                "model": model,
-                "key_id": kid,
-                "usage": {"input_tokens": in_tok, "output_tokens": out_tok, "cost_usd": round(cost, 8)},
-                "latency_ms": round(latency * 1000, 1),
-                "attempts": attempts,
-            }
-            self.emit("providers.used", {"provider_id": p["id"], "model": model, "latency_ms": response["latency_ms"]})
-            return response
-        if last_error:
-            raise ProviderError(last_error.code, last_error.message, last_error.status)
-        raise ProviderError("no_route", "All provider attempts failed.")
+        response = self.manager.run(self, params, candidates)
+        response["difficulty"] = difficulty
+        return response
 
-    def _cooldown_for(self, exc: ProviderError, p: dict[str, Any]) -> float:
-        if exc.code == "rate_limit":
-            if exc.retry_after:
-                return max(1.0, min(86400.0, exc.retry_after))
-            reset = _retry_after(exc.headers)
-            return max(1.0, min(86400.0, reset)) if reset else 60.0
-        if exc.code == "quota":
-            return 3600.0
-        if exc.code == "auth":
-            return 900.0
-        if exc.code == "model_unavailable":
-            return 0.0
-        if exc.code in ("network", "timeout"):
-            return 20.0
-        if exc.code == "server":
-            return 10.0
-        return 0.0
+    def _cooldown_for(self, exc: ProviderError, p: dict[str, Any], key_id: str | None = None) -> float:
+        return self.manager.cooldown_for(exc, p, key_id)
 
     def _request(self, p: dict[str, Any], key: dict[str, Any], method: str, url: str, headers: dict[str, str], body: Any, timeout: float, model: str = "") -> HttpResponse:
         try:

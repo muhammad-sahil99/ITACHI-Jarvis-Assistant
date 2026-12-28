@@ -71,7 +71,7 @@ public sealed class BridgeActionGateway : IActionGateway, ISkillSource, IFixKnow
             }
             if (method.StartsWith("browser.", StringComparison.Ordinal) || method.StartsWith("desktop.", StringComparison.Ordinal)
                 || method.StartsWith("terminal.", StringComparison.Ordinal) || method.StartsWith("file.", StringComparison.Ordinal)
-                || method.StartsWith("office.", StringComparison.Ordinal))
+                || method.StartsWith("office.", StringComparison.Ordinal) || method.StartsWith("web.", StringComparison.Ordinal))
             {
                 var data = await _bridge.CallAsync("automation.execute", new Dictionary<string, object?> { ["method"] = method, ["args"] = args }, TimeSpan.FromSeconds(240), ct).ConfigureAwait(false);
                 bool ok = IsOk(data);
@@ -82,7 +82,7 @@ public sealed class BridgeActionGateway : IActionGateway, ISkillSource, IFixKnow
         {
             return new ActionResult(false, e.Message, default, e.Code);
         }
-        return new ActionResult(false, $"Unknown action method '{action.Method}'. Use browser.*, desktop.*, terminal.*, file.*, office.*, connector.<id>.<action>, memory.* or skill.*.", default, "unknown_method");
+        return new ActionResult(false, $"Unknown action method '{action.Method}'. Use browser.*, desktop.*, terminal.*, file.*, office.*, web.*, connector.<id>.<action>, memory.* or skill.*.", default, "unknown_method");
     }
 
     public async Task<VerificationResult> VerifyAsync(PlannedAction action, ActionResult execution, CancellationToken ct = default)
@@ -162,7 +162,8 @@ public sealed class BridgeActionGateway : IActionGateway, ISkillSource, IFixKnow
                 VerificationState state = verified ? VerificationState.Verified : (StateText(data) == "unknown" ? VerificationState.Unknown : VerificationState.Failed);
                 return new VerificationResult(verified, verified ? "Desktop read-back confirmed the expected window state." : "Desktop read-back did not confirm the expected window state. Add expect.title_contains for a real check.", data, state);
             }
-            if (method.StartsWith("terminal.", StringComparison.Ordinal) || method.StartsWith("file.", StringComparison.Ordinal) || method.StartsWith("office.", StringComparison.Ordinal))
+            if (method.StartsWith("terminal.", StringComparison.Ordinal) || method.StartsWith("file.", StringComparison.Ordinal) || method.StartsWith("office.", StringComparison.Ordinal)
+                || method.StartsWith("web.", StringComparison.Ordinal))
             {
                 string prefix = method.Split('.', 2)[0];
                 var verifyArgs = new Dictionary<string, object?>

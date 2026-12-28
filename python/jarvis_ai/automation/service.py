@@ -29,6 +29,7 @@ DESKTOP_OPS = [
 TERMINAL_OPS = ["start", "run", "read", "list", "stop"]
 FILE_OPS = ["read", "write", "edit", "copy", "move", "rename", "delete", "list", "search"]
 OFFICE_APPS = ["word", "excel", "powerpoint", "outlook", "access"]
+WEB_OPS = ["search", "fetch"]
 
 # Feature switch for each newer operation. Older operations have no entry (always on).
 OP_FEATURES = {
@@ -59,7 +60,7 @@ class ActionError(RuntimeError):
 
 class AutomationService:
     def __init__(self, home: Path | str, emit: Any = None, features: Any = None, api_lookup: Any = None,
-                 skill_lookup: Any = None, vision_lookup: Any = None, action_hook: Any = None):
+                 skill_lookup: Any = None, vision_lookup: Any = None, action_hook: Any = None, web_transport: Any = None):
         self.home = Path(home)
         self.emit = emit or (lambda _n, _d: None)
         self._lock = threading.Lock()
@@ -74,6 +75,8 @@ class AutomationService:
         self.skill_lookup = skill_lookup
         self.vision_lookup = vision_lookup
         self.action_hook = action_hook
+        # C6: tests pass a scripted transport here; production uses urllib.
+        self.web_transport = web_transport
         if features is not None:
             self._feature = features
         else:
@@ -224,6 +227,8 @@ class AutomationService:
                 result = self._file_action(method, args)
             elif method.startswith("office."):
                 result = self._office_action(method, args)
+            elif method.startswith("web."):
+                result = self._web_action(method, args)
             else:
                 raise ActionError("unknown_action", f"Unknown action method: {method}")
             if isinstance(result, dict) and result.get("ok") is not False:
@@ -278,6 +283,8 @@ class AutomationService:
                 return {"verified": verified, "state": self._state(verified), "method": "desktop.observe", "checks": checks, "evidence": evidence}
             if method in ("file", "terminal", "office") or method.startswith(("file.", "terminal.", "office.")):
                 return self._verify_local(method, args)
+            if method == "web" or method.startswith("web."):
+                return self._verify_web(method, args)
             raise ActionError("unknown_action", f"Cannot verify method: {method}")
         except ActionError:
             raise
@@ -325,6 +332,79 @@ class AutomationService:
                 raise ActionError(exc.code, exc.message) from exc
             return {**result, "state": self._state(bool(result.get("verified")))}
         raise ActionError("unknown_action", f"Cannot verify method: {action_method}")
+
+    # ---------- C6 web research ----------
+    def _web_action(self, method: str, args: dict[str, Any]) -> dict[str, Any]:
+        op = method.split(".", 1)[1]
+        if op not in WEB_OPS:
+            raise ActionError("unknown_action", f"Unknown web action: {method}")
+        self._require_feature("C6")
+        from ..web import WebError, fetch_page, search_web
+
+        try:
+            if op == "fetch":
+                try:
+                    max_chars = max(200, min(20000, int(args.get("max_chars", 4000))))
+                except (TypeError, ValueError) as exc:
+                    raise ActionError("bad_request", "max_chars must be a number from 200 to 20000.") from exc
+                return fetch_page(args.get("url"), max_chars, transport=self.web_transport)
+            return search_web(args.get("query"), args.get("max_results", 5), transport=self.web_transport)
+        except WebError as exc:
+            raise ActionError(exc.code, exc.message) from exc
+
+    @staticmethod
+    def _web_needles(value: Any) -> list[str]:
+        if value is None:
+            return []
+        if isinstance(value, str):
+            return [value] if value else []
+        if isinstance(value, (list, tuple)):
+            return [str(v) for v in value if str(v)]
+        return [str(value)]
+
+    def _verify_web(self, method: str, args: dict[str, Any]) -> dict[str, Any]:
+        action_method = str(args.get("method") or method)
+        op = action_method.split(".", 1)[1] if "." in action_method else action_method
+        self._require_feature("C6")
+        from ..web import WebError, fetch_page
+
+        expect = args.get("expect") if isinstance(args.get("expect"), dict) else {}
+        evidence = args.get("evidence") if isinstance(args.get("evidence"), dict) else {}
+        call_args = args.get("call_args") if isinstance(args.get("call_args"), dict) else {}
+        checks: list[dict[str, Any]] = []
+        if op == "search":
+            results = evidence.get("results") if isinstance(evidence.get("results"), list) else []
+            checks.append({"name": "results", "ok": len(results) > 0, "detail": f"{len(results)} result(s)"})
+            text = " ".join(
+                f"{r.get('title', '')} {r.get('snippet', '')} {r.get('url', '')}" for r in results if isinstance(r, dict)
+            ).lower()
+            for needle in self._web_needles(expect.get("text_contains")):
+                checks.append({"name": "text_contains", "ok": needle.lower() in text, "detail": needle})
+            for needle in self._web_needles(expect.get("text_absent")):
+                checks.append({"name": "text_absent", "ok": needle.lower() not in text, "detail": needle})
+            verified = all(c["ok"] for c in checks)
+            return {"verified": verified, "state": self._state(verified), "method": "web.observe", "checks": checks, "evidence": evidence}
+        # web.fetch: read the page again and check what it shows now.
+        try:
+            again = fetch_page(call_args.get("url") or evidence.get("url"), transport=self.web_transport)
+        except WebError as exc:
+            return {"verified": False, "unknown": True, "state": "unknown", "method": "web.observe", "checks": [{"name": "reachable", "ok": False, "detail": exc.message}], "evidence": evidence}
+        page_text = (again.get("text") or "").lower()
+        page_title = (again.get("title") or "").lower()
+        if expect.get("title_contains"):
+            needle = str(expect["title_contains"]).lower()
+            checks.append({"name": "title_contains", "ok": needle in page_title, "detail": str(expect["title_contains"])})
+        for needle in self._web_needles(expect.get("text_contains")):
+            checks.append({"name": "text_contains", "ok": needle.lower() in page_text, "detail": needle})
+        for needle in self._web_needles(expect.get("text_absent")):
+            checks.append({"name": "text_absent", "ok": needle.lower() not in page_text, "detail": needle})
+        if not checks:
+            checks.append({"name": "page_text", "ok": bool(again.get("text")), "detail": f"{len(again.get('text') or '')} characters"})
+        verified = all(c["ok"] for c in checks)
+        return {
+            "verified": verified, "state": self._state(verified), "method": "web.observe", "checks": checks,
+            "evidence": {**evidence, "read_back": {"title": again.get("title"), "chars": len(again.get("text") or "")}},
+        }
 
     def submit_two_factor(self, args: dict[str, Any]) -> dict[str, Any]:
         """H5: enter a one-time code the user gave. The code is never stored or returned."""

@@ -106,6 +106,13 @@ public static class RiskClassifier
 
         if (m == "ai.vision") return ("read", "reads an image with a vision model");
 
+        if (m.StartsWith("web.", StringComparison.Ordinal))
+        {
+            string op = m.Split('.').Last();
+            if (op is "search" or "fetch") return ("read", "reads public web pages");
+            return ("confirm", "unknown web action");
+        }
+
         if (m.StartsWith("terminal.", StringComparison.Ordinal))
         {
             string op = m.Split('.').Last();

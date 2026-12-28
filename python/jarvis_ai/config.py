@@ -174,6 +174,8 @@ def default_config() -> dict[str, Any]:
             "allow_paid": True,
             "max_attempts": 4,
             "model_preferences": {},
+            # D4: easy/hard difficulty routing. easy_max_tokens counts non-system prompt tokens.
+            "difficulty": {"enabled": True, "easy_max_tokens": 350, "easy_max_chars": 1200},
         },
     }
 
@@ -231,6 +233,9 @@ def normalize_config(raw: dict[str, Any] | None) -> dict[str, Any]:
                 key_id = uuid.uuid4().hex[:8]
             seen.add(key_id)
             entry: dict[str, Any] = {"id": key_id, "label": str(k.get("label", ""))}
+            # D2: per-key manual limits (rpm, rpd, tpm, requests, tokens) survive reloads.
+            if isinstance(k.get("limits"), dict) and k["limits"]:
+                entry["limits"] = dict(k["limits"])
             if value:
                 entry["value"] = str(value)
             if ref:
@@ -277,7 +282,10 @@ class ConfigStore:
                             self.last_vault_error = str(exc)
                             value = ""
                     if value:
-                        resolved.append({"id": k["id"], "value": value, "label": k.get("label", "")})
+                        entry = {"id": k["id"], "value": value, "label": k.get("label", "")}
+                        if isinstance(k.get("limits"), dict) and k["limits"]:
+                            entry["limits"] = dict(k["limits"])
+                        resolved.append(entry)
                 p["keys"] = resolved
         return cfg
 
@@ -292,6 +300,8 @@ class ConfigStore:
                     value = str(k.get("value") or "")
                     ref = k.get("vault_ref")
                     entry: dict[str, Any] = {"id": k["id"], "label": k.get("label", "")}
+                    if isinstance(k.get("limits"), dict) and k["limits"]:
+                        entry["limits"] = dict(k["limits"])
                     if encrypt and value:
                         ref = f"provider:{p['id']}:{k['id']}"
                         self.vault.set(ref, value)
@@ -340,7 +350,7 @@ def redact(config: dict[str, Any]) -> dict[str, Any]:
         keys = []
         for k in p.get("keys", []):
             hint = key_hint(k["value"]) if k.get("value") else str(k.get("hint") or "")
-            keys.append({"id": k["id"], "label": k.get("label", ""), "hint": hint})
+            keys.append({"id": k["id"], "label": k.get("label", ""), "hint": hint, "limits": dict(k.get("limits") or {})})
         p["keys"] = keys
         p.pop("api_key", None)
     return out

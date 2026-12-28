@@ -3,6 +3,7 @@ using System.Text.Json;
 using System.Threading.Channels;
 using Jarvis.Core.Actions;
 using Jarvis.Core.Bridge;
+using Jarvis.Core.Features;
 using Jarvis.Core.Memory;
 
 namespace Jarvis.Core.Agents;
@@ -19,6 +20,8 @@ public sealed class AgentTeamSystem : IAsyncDisposable
     private readonly ConcurrentDictionary<string, Team> _teams = new();
     private readonly object _logLock = new();
     private readonly string? _logPath;
+    private readonly IReadOnlyDictionary<string, AgentPermissions>? _permissionOverrides;
+    private readonly FeatureFlags _features;
 
     public IAgentBrain Brain { get; }
     public TaskHarness Harness { get; }
@@ -27,12 +30,16 @@ public sealed class AgentTeamSystem : IAsyncDisposable
     public event Action<AgentSnapshot>? AgentUpdated;
     public event Action<string>? UserFacing;
 
-    public AgentTeamSystem(IAgentBrain brain, TaskHarness harness, MemoryStore memory, string? eventLogPath = null)
+    public AgentTeamSystem(IAgentBrain brain, TaskHarness harness, MemoryStore memory, string? eventLogPath = null,
+        IReadOnlyDictionary<string, AgentPermissions>? permissions = null, FeatureFlags? features = null)
     {
         Brain = brain;
         Harness = harness;
         Memory = memory;
         _logPath = eventLogPath;
+        // C2: optional per-name or per-role permission overrides on top of the role defaults.
+        _permissionOverrides = permissions ?? new Dictionary<string, AgentPermissions>(StringComparer.OrdinalIgnoreCase);
+        _features = features ?? new FeatureFlags();
         if (!string.IsNullOrWhiteSpace(_logPath)) Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(_logPath))!);
         var chef = new AgentActor(this, new AgentProfile("Chef", AgentRoles.Chef, AgentRoster.InstructionsFor(AgentRoles.Chef)));
         _agents[chef.Name] = chef;
@@ -74,6 +81,57 @@ public sealed class AgentTeamSystem : IAsyncDisposable
 
     public IReadOnlyList<AgentSnapshot> GetAgents() => _agents.Values.Select(a => a.Snapshot()).OrderBy(a => a.Role == AgentRoles.Chef ? 0 : 1).ThenBy(a => a.Name, StringComparer.OrdinalIgnoreCase).ToList();
     public IReadOnlyCollection<Team> GetTeams() => _teams.Values.ToList();
+
+    // ---------- C2 permissions, limits and ranks ----------
+    internal bool FeatureOn(string id) => _features.IsEnabled(id);
+
+    internal AgentPermissions PermissionsFor(AgentProfile profile)
+    {
+        if (!FeatureOn("C2")) return AgentPermissions.Unlimited();
+        if (_permissionOverrides is not null)
+        {
+            if (_permissionOverrides.TryGetValue(profile.Name, out var byName)) return byName;
+            if (_permissionOverrides.TryGetValue(profile.Role, out var byRole)) return byRole;
+        }
+        return AgentRoster.PermissionsFor(profile.Role);
+    }
+
+    /// <summary>C3: the board in dependency order for the Teams view and tests.</summary>
+    public IReadOnlyList<TeamTask> GetSchedule(string teamId)
+    {
+        if (!_teams.TryGetValue(teamId ?? "", out var team)) throw new KeyNotFoundException($"No team with id '{teamId}'.");
+        lock (team.SyncRoot) return TeamSchedule.Order(team.Tasks);
+    }
+
+    /// <summary>C3: start tasks whose dependencies are all Done, in dependency order. Returns the started task ids.</summary>
+    internal async Task<List<string>> DispatchReadyTasksAsync(Team team, CancellationToken ct)
+    {
+        var dispatched = new List<string>();
+        if (!FeatureOn("C3")) return dispatched;
+        var ready = new List<(string Id, string Assignee, string AssignedBy, string Title, string Goal)>();
+        lock (team.SyncRoot)
+        {
+            var done = new HashSet<string>(team.Tasks.Where(t => t.Status == TeamTaskStatus.Done).Select(t => t.Id), StringComparer.OrdinalIgnoreCase);
+            foreach (var task in TeamSchedule.Order(team.Tasks))
+            {
+                if (task.Status != TeamTaskStatus.Pending) continue;
+                if (task.DependsOn.Count == 0 || !task.DependsOn.All(done.Contains)) continue;
+                task.Status = TeamTaskStatus.InProgress;
+                task.UpdatedAt = DateTimeOffset.UtcNow;
+                ready.Add((task.Id, task.AssignedTo, task.AssignedBy, task.Title, string.IsNullOrWhiteSpace(task.Goal) ? task.Title : task.Goal));
+            }
+        }
+        foreach (var item in ready)
+        {
+            string from = string.IsNullOrWhiteSpace(item.AssignedBy) ? team.Leader : item.AssignedBy;
+            var payload = ToElement(new Dictionary<string, object?> { ["title"] = item.Title, ["goal"] = item.Goal, ["team_id"] = team.Id, ["assigned_by"] = from });
+            Post(new AgentMessage { From = from, To = item.Assignee, Kind = "task.assign", TeamId = team.Id, TaskId = item.Id, Payload = payload });
+            Log(new { type = "task.unblocked", teamId = team.Id, taskId = item.Id, to = item.Assignee });
+            dispatched.Add(item.Id);
+        }
+        await Task.CompletedTask.ConfigureAwait(false);
+        return dispatched;
+    }
 
     // ---------- team building and message routing ----------
     private AgentActor GetActor(string name)
@@ -202,6 +260,11 @@ public sealed class AgentTeamSystem : IAsyncDisposable
             throw new InvalidOperationException("An agent cannot delegate to itself.");
         if (goal.Length == 0) throw new InvalidOperationException("A delegated task needs a goal.");
         var team = TeamOf(from);
+        // C2 ranks: an agent assigns work only to a teammate of equal or lower rank.
+        string targetRoleForRank = _agents.TryGetValue(targetName, out var probe) ? probe.Profile.Role : AgentRoster.RoleForNewAgent(targetName, null);
+        if (FeatureOn("C2") && !from.Profile.Role.Equals(AgentRoles.Chef, StringComparison.OrdinalIgnoreCase)
+            && AgentRoster.RankLevel(from.Profile.Role) > AgentRoster.RankLevel(targetRoleForRank))
+            throw new InvalidOperationException($"{targetName} ({AgentRoster.RankName(targetRoleForRank)}) has a higher rank than {from.Name} ({AgentRoster.RankName(from.Profile.Role)}). Only an equal or higher rank can assign work.");
         AgentActor target;
         if (_agents.TryGetValue(targetName, out var existing))
         {
@@ -230,6 +293,7 @@ public sealed class AgentTeamSystem : IAsyncDisposable
         string title = string.IsNullOrWhiteSpace(delegation.Title) ? (goal.Length > 120 ? goal[..120] : goal) : delegation.Title!.Trim();
         if (team != null)
         {
+            bool waiting = false;
             lock (team.SyncRoot)
             {
                 var task = team.Tasks.FirstOrDefault(t => t.Id == taskId);
@@ -239,8 +303,36 @@ public sealed class AgentTeamSystem : IAsyncDisposable
                     team.Tasks.Add(task);
                 }
                 task.Title = title.Length > 200 ? title[..200] : title;
-                task.Status = TeamTaskStatus.InProgress;
+                task.Goal = goal.Length > 1200 ? goal[..1200] : goal;
+                // C3: keep only dependencies that exist on the board; reject cycles.
+                if (FeatureOn("C3") && delegation.DependsOn is { Count: > 0 })
+                {
+                    var others = team.Tasks.Where(t => !t.Id.Equals(taskId, StringComparison.OrdinalIgnoreCase)).ToList();
+                    var known = others.GroupBy(t => t.Id, StringComparer.OrdinalIgnoreCase).ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
+                    var deps = new List<string>();
+                    foreach (string raw in delegation.DependsOn)
+                    {
+                        string needle = (raw ?? "").Trim();
+                        if (needle.Length == 0) continue;
+                        string? matchId = known.TryGetValue(needle, out var byId)
+                            ? byId.Id
+                            : others.FirstOrDefault(t => t.Title.Equals(needle, StringComparison.OrdinalIgnoreCase))?.Id;
+                        if (matchId is null) throw new InvalidOperationException($"Unknown dependency '{needle}'. Use the taskId or the exact title of an earlier task.");
+                        if (!deps.Contains(matchId, StringComparer.OrdinalIgnoreCase)) deps.Add(matchId);
+                    }
+                    if (TeamSchedule.WouldCycle(others, taskId, deps))
+                        throw new InvalidOperationException("Task dependencies form a cycle; a task cannot wait for itself.");
+                    task.DependsOn = deps;
+                }
+                waiting = task.DependsOn.Count > 0 && !task.DependsOn.All(dep => team.Tasks.Any(t => t.Id.Equals(dep, StringComparison.OrdinalIgnoreCase) && t.Status == TeamTaskStatus.Done));
+                task.Status = waiting ? TeamTaskStatus.Pending : TeamTaskStatus.InProgress;
                 task.UpdatedAt = DateTimeOffset.UtcNow;
+            }
+            if (waiting)
+            {
+                Log(new { type = "task.waiting", teamId = team.Id, taskId, from = from.Name, to = target.Name, title });
+                await Task.CompletedTask.ConfigureAwait(false);
+                return;
             }
         }
         var payload = ToElement(new Dictionary<string, object?> { ["title"] = title, ["goal"] = goal, ["team_id"] = team?.Id, ["assigned_by"] = from.Name });
@@ -280,7 +372,8 @@ public sealed class AgentTeamSystem : IAsyncDisposable
         }
         else if (team != null && kind == "task.update")
         {
-            UpdateTaskFromPayload(team, from, targetName, taskId, payload);
+            if (UpdateTaskFromPayload(team, from, targetName, taskId, payload))
+                await DispatchReadyTasksAsync(team, ct).ConfigureAwait(false);
         }
         else if (team != null && kind == "help.request")
         {
@@ -304,7 +397,7 @@ public sealed class AgentTeamSystem : IAsyncDisposable
         return team.Tasks.LastOrDefault(t => t.AssignedTo.Equals(assignedTo, StringComparison.OrdinalIgnoreCase) && t.Status is TeamTaskStatus.InProgress or TeamTaskStatus.Blocked);
     }
 
-    private static void UpdateTaskFromPayload(Team team, AgentActor from, string target, string? taskId, JsonElement payload)
+    private static bool UpdateTaskFromPayload(Team team, AgentActor from, string target, string? taskId, JsonElement payload)
     {
         string? status = Str(payload, "status")?.ToLowerInvariant();
         string? title = Str(payload, "title");
@@ -317,11 +410,12 @@ public sealed class AgentTeamSystem : IAsyncDisposable
                 task = new TeamTask { Id = taskId!, AssignedTo = target, AssignedBy = from.Name, Status = TeamTaskStatus.InProgress };
                 team.Tasks.Add(task);
             }
-            if (task is null) return;
+            if (task is null) return false;
             if (!string.IsNullOrWhiteSpace(title)) task.Title = title!.Length > 200 ? title[..200] : title;
             if (!string.IsNullOrWhiteSpace(result)) task.Result = result!.Length > 2000 ? result[..2000] : result;
             task.Status = status switch { "done" or "completed" => TeamTaskStatus.Done, "blocked" or "failed" => TeamTaskStatus.Blocked, "pending" => TeamTaskStatus.Pending, _ => TeamTaskStatus.InProgress };
             task.UpdatedAt = DateTimeOffset.UtcNow;
+            return task.Status == TeamTaskStatus.Done;
         }
     }
 
@@ -359,15 +453,24 @@ public sealed class AgentTeamSystem : IAsyncDisposable
         var payload = ToElement(new Dictionary<string, object?> { ["summary"] = final, ["from"] = from.Name, ["task_id"] = taskId, ["last_verified"] = verified });
         if (!Post(new AgentMessage { From = from.Name, To = targetName, Kind = "result", TeamId = team?.Id, TaskId = taskId, Payload = payload, ReplyTo = from.Name }))
             throw new InvalidOperationException($"Could not deliver the result to {targetName}.");
+        bool finished = false;
         if (team != null)
         {
             lock (team.SyncRoot)
             {
                 var task = FindTask(team, taskId, from.Name) ?? FindTask(team, null, from.Name);
-                if (task != null) { task.Status = TeamTaskStatus.Done; task.Result = final.Length > 2000 ? final[..2000] : final; task.UpdatedAt = DateTimeOffset.UtcNow; }
+                if (task != null)
+                {
+                    task.Status = TeamTaskStatus.Done;
+                    task.Result = final.Length > 2000 ? final[..2000] : final;
+                    task.UpdatedAt = DateTimeOffset.UtcNow;
+                    finished = true;
+                }
                 if (from.Name.Equals(team.Leader, StringComparison.OrdinalIgnoreCase) && targetName.Equals("Chef", StringComparison.OrdinalIgnoreCase)) team.Status = "done";
             }
         }
+        // C3: tasks that waited on this one can start now.
+        if (finished) await DispatchReadyTasksAsync(team!, ct).ConfigureAwait(false);
         await Task.CompletedTask.ConfigureAwait(false);
     }
 
@@ -456,7 +559,7 @@ public sealed class AgentTeamSystem : IAsyncDisposable
         public AgentSnapshot Snapshot()
         {
             lock (_sync)
-                return new AgentSnapshot(Name, Profile.Role, Profile.TeamId, Profile.Leader != null && Profile.Leader.Equals(Name, StringComparison.OrdinalIgnoreCase), _state, _busy, _currentWork, _lastVerified, _waitingOn, _failedAttempts, Profile.Leader, _updated);
+                return new AgentSnapshot(Name, Profile.Role, Profile.TeamId, Profile.Leader != null && Profile.Leader.Equals(Name, StringComparison.OrdinalIgnoreCase), _state, _busy, _currentWork, _lastVerified, _waitingOn, _failedAttempts, Profile.Leader, _updated, AgentRoster.RankName(Profile.Role));
         }
 
         private void SetState(string state, string work, bool busy, string? waitingOn = null)
@@ -481,7 +584,7 @@ public sealed class AgentTeamSystem : IAsyncDisposable
             _system.RaiseAgent(snapshot);
         }
 
-        private AgentSnapshot SnapshotUnsafe() => new(Name, Profile.Role, Profile.TeamId, Profile.Leader != null && Profile.Leader.Equals(Name, StringComparison.OrdinalIgnoreCase), _state, _busy, _currentWork, _lastVerified, _waitingOn, _failedAttempts, Profile.Leader, _updated);
+        private AgentSnapshot SnapshotUnsafe() => new(Name, Profile.Role, Profile.TeamId, Profile.Leader != null && Profile.Leader.Equals(Name, StringComparison.OrdinalIgnoreCase), _state, _busy, _currentWork, _lastVerified, _waitingOn, _failedAttempts, Profile.Leader, _updated, AgentRoster.RankName(Profile.Role));
 
         private async Task RunAsync(CancellationToken ct)
         {
@@ -574,12 +677,42 @@ public sealed class AgentTeamSystem : IAsyncDisposable
             string blockDetail = "";
             ActionOutcome? lastOutcome = null;
             var evidenceNotes = new List<string>();
+            // C2: role permissions and per-turn limits (actions, seconds, estimated tokens).
+            bool c2 = _system.FeatureOn("C2");
+            var permissions = _system.PermissionsFor(Profile);
+            var turnClock = System.Diagnostics.Stopwatch.StartNew();
+            int actionsRun = 0;
+            long estimatedTokens = (query.Length + decision.Say.Length + decision.Final.Length) / 4;
+            foreach (var memory in memories) estimatedTokens += (memory.Content?.Length ?? 0) / 4;
+            bool stopped = false;
+            string stopDetail = "";
             foreach (var action in actions)
             {
                 ct.ThrowIfCancellationRequested();
+                if (c2)
+                {
+                    if (actionsRun >= permissions.MaxActionsPerTurn)
+                    {
+                        stopped = true; stopDetail = $"Turn action limit reached ({permissions.MaxActionsPerTurn} actions)."; break;
+                    }
+                    if (permissions.MaxSecondsPerTurn > 0 && turnClock.Elapsed.TotalSeconds > permissions.MaxSecondsPerTurn)
+                    {
+                        stopped = true; stopDetail = $"Turn time limit reached ({permissions.MaxSecondsPerTurn} s)."; break;
+                    }
+                    if (permissions.MaxTokensPerTurn > 0 && estimatedTokens > permissions.MaxTokensPerTurn)
+                    {
+                        stopped = true; stopDetail = $"Turn token limit reached ({permissions.MaxTokensPerTurn} tokens)."; break;
+                    }
+                    if (!permissions.Allows(action.Method))
+                    {
+                        stopped = true; stopDetail = $"{action.Method} is not permitted for role {Profile.Role}."; break;
+                    }
+                }
                 SetState("Working", $"{action.Method} {action.Target}".Trim(), true);
                 var outcome = await _system.Harness.ExecuteAsync(action, Name, ct).ConfigureAwait(false);
                 lastOutcome = outcome;
+                actionsRun++;
+                estimatedTokens += EstimateTokens(action, outcome);
                 if (outcome.Verified)
                 {
                     SetLastVerified(outcome.Summary);
@@ -598,6 +731,30 @@ public sealed class AgentTeamSystem : IAsyncDisposable
                     lock (_sync) _failedAttempts += failedCount;
                     break;
                 }
+            }
+
+            if (stopped)
+            {
+                // A role limit or a tool outside the role stops the turn; it is reported, not retried.
+                SetLastVerified(stopDetail);
+                SetState("Idle", "", false, "");
+                if (isChef)
+                {
+                    string message = "I could not finish that safely. " + stopDetail;
+                    if (userEnv?.Reply == null) _system.EmitUser(message); else replyText = message;
+                    await _system.Memory.AddShortTermAsync(session, "private", Name, "assistant", message, ct).ConfigureAwait(false);
+                    if (replyText != null) userEnv!.Reply?.TrySetResult(replyText);
+                }
+                else
+                {
+                    string to = _replyTo ?? Profile.Leader ?? "Chef";
+                    await _system.SendOutgoingAsync(this, new OutgoingMessage
+                    {
+                        To = to, Kind = "task.update", TaskId = TaskId,
+                        Payload = new Dictionary<string, object?> { ["status"] = "blocked", ["result"] = "Blocked: " + stopDetail },
+                    }, ct).ConfigureAwait(false);
+                }
+                return;
             }
 
             if (blocked)
@@ -693,6 +850,14 @@ public sealed class AgentTeamSystem : IAsyncDisposable
                 try { await _system.Memory.AddShortTermAsync("agent:" + Name, Profile.TeamId ?? "private", Name, "assistant", turnSummary, ct).ConfigureAwait(false); } catch { }
             }
             if (replyText != null) userEnv?.Reply?.TrySetResult(replyText);
+        }
+
+        private static long EstimateTokens(PlannedAction action, ActionOutcome outcome)
+        {
+            long chars = (action.Target?.Length ?? 0) + (outcome.Detail?.Length ?? 0) + (outcome.Summary?.Length ?? 0);
+            if (action.Args is not null)
+                foreach (var pair in action.Args) chars += (pair.Key?.Length ?? 0) + (pair.Value?.ToString()?.Length ?? 0);
+            return Math.Max(1, chars / 4);
         }
 
         private async Task RememberResultAsync(string session, string finalText, CancellationToken ct)

@@ -13,7 +13,7 @@ from typing import Any
 from . import __version__
 from .automation.service import (
     BROWSER_OPS, DESKTOP_OPS, DESKTOP_OP_FEATURES, FILE_OPS, FILE_OP_FEATURES, OFFICE_APPS,
-    OP_FEATURES, TERMINAL_OPS, ActionError, AutomationService, platform_summary,
+    OP_FEATURES, TERMINAL_OPS, WEB_OPS, ActionError, AutomationService, platform_summary,
 )
 from .bridge import BridgeError, BridgeServer
 from .config import ConfigStore, jarvis_home
@@ -61,13 +61,17 @@ class Dispatcher:
             except VaultError as exc:
                 self.vault_error = str(exc)
         self.store = ConfigStore(self.home, vault=self.vault, encrypt_keys=lambda: self._features().is_enabled("H5"))
-        self.providers = ProviderService(self.store, transport=transport, emit=self.emit)
+        self.providers = ProviderService(self.store, transport=transport, emit=self.emit, features=lambda fid: self._features().is_enabled(fid))
+
+        def openai_keys() -> list[str]:
+            for p in self.providers.config.get("providers", []):
+                if p.get("id") == "openai":
+                    return [str(k.get("value") or "") for k in p.get("keys") or [] if str(k.get("value") or "")]
+            return []
 
         def openai_key() -> str | None:
-            for p in self.providers.config.get("providers", []):
-                if p.get("id") == "openai" and p.get("keys"):
-                    return str(p["keys"][0].get("value") or "") or None
-            return None
+            keys = openai_keys()
+            return keys[0] if keys else None
 
         self.automation = AutomationService(
             self.home, emit=self.emit,
@@ -76,11 +80,12 @@ class Dispatcher:
             skill_lookup=lambda host, name: self._skill_lookup(host, name),
             vision_lookup=self._vision_available,
             action_hook=self._on_automation_action,
+            web_transport=transport,
         )
         self._capture: dict[str, Any] | None = None
         self.mcp = McpManager(self.home)
         self._api: LocalApiServer | None = None
-        self.voice = VoiceService(openai_key, self.home, transport=transport)
+        self.voice = VoiceService(openai_key, self.home, transport=transport, keys_getter=openai_keys, features=lambda fid: self._features().is_enabled(fid))
         self.connectors = ConnectorRegistry(
             self.automation, self.voice, self.home, emit=self.emit, transport=transport,
             vault=self.vault, use_vault=lambda: self._features().is_enabled("H5"),
@@ -92,6 +97,9 @@ class Dispatcher:
             "providers.add_key": self.providers_add_key, "providers.remove_key": self.providers_remove_key,
             "providers.introspect": self.providers_introspect, "providers.quota": self.providers_quota,
             "providers.chat": self.providers_chat, "ai.chat": self.providers_chat,
+            # D2 per-key limits, D4 routing, C6 web research.
+            "providers.set_key_limits": self.providers_set_key_limits, "providers.set_routing": self.providers_set_routing,
+            "web.search": self.web_search, "web.fetch": self.web_fetch,
             "automation.execute": self.automation_execute, "automation.verify": self.automation_verify,
             "automation.two_factor": self.automation_two_factor,
             "automation.capabilities": self.automation_capabilities,
@@ -204,6 +212,27 @@ class Dispatcher:
 
     def providers_chat(self, p: dict[str, Any]) -> dict[str, Any]:
         return self.providers.chat(p)
+
+    def providers_set_key_limits(self, p: dict[str, Any]) -> dict[str, Any]:
+        self._require("D2", "per-key limits")
+        limits = p.get("limits") if isinstance(p.get("limits"), dict) else None
+        if limits is None and p.get("limits") not in (None, {}):
+            raise BridgeError("bad_request", "limits must be an object with rpm, rpd, tpm, requests or tokens.")
+        config = self.providers.set_key_limits(self._str(p, "provider_id"), self._str(p, "key_id"), limits)
+        return {"config": config, "quota": self.providers.quota()}
+
+    def providers_set_routing(self, p: dict[str, Any]) -> dict[str, Any]:
+        self._require("D4", "model difficulty and role routing")
+        patch = p.get("routing") if isinstance(p.get("routing"), dict) else {}
+        config = self.providers.set_routing(patch)
+        return {"config": config, "routing": self.providers.config.get("routing", {})}
+
+    # ---------- C6 web research ----------
+    def web_search(self, p: dict[str, Any]) -> dict[str, Any]:
+        return self.automation.execute("web.search", p)
+
+    def web_fetch(self, p: dict[str, Any]) -> dict[str, Any]:
+        return self.automation.execute("web.fetch", p)
 
     def automation_execute(self, p: dict[str, Any]) -> dict[str, Any]:
         result = self.automation.execute(self._str(p, "method"), p.get("args") or {})
@@ -353,6 +382,8 @@ class Dispatcher:
             return bool(cid and action) and action in self.connectors.actions().get(cid, [])
         if prefix == "ai":
             return rest == "vision" and features.is_enabled("A2")
+        if prefix == "web":
+            return rest in WEB_OPS and features.is_enabled("C6")
         if prefix == "memory":
             return rest in ("remember", "forget")
         return False
@@ -740,6 +771,7 @@ class Dispatcher:
             "file": [f"file.{op}" for op in FILE_OPS if features.is_enabled(FILE_OP_FEATURES[op])],
             "office": [f"office.{app}" for app in OFFICE_APPS] if features.is_enabled("A7") else [],
             "ai": ["ai.vision"] if features.is_enabled("A2") else [],
+            "web": [f"web.{op}" for op in WEB_OPS] if features.is_enabled("C6") else [],
             "skills": ["skill.run", "skill.record", "skill.list"] if features.is_enabled("E2") else [],
             "connectors": {cid: [f"connector.{cid}.{action}" for action in actions] for cid, actions in self.connectors.actions().items()},
             "memory": ["memory.remember", "memory.forget"],

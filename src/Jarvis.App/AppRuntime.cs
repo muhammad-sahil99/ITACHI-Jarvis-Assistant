@@ -78,7 +78,7 @@ public sealed class AppRuntime : IAsyncDisposable
             var ledger = features.IsEnabled("H2") ? new IdempotencyLedger(Path.Combine(home, "action-ledger.json")) : null;
             var harness = new TaskHarness(new BridgeActionGateway(bridge, memory), approvals, leases, ledger, prompts, features);
             var brain = new LlmAgentBrain(new BridgeAiChat(bridge), features: features);
-            var agents = new AgentTeamSystem(brain, harness, memory, Path.Combine(home, "logs", "agents.jsonl"));
+            var agents = new AgentTeamSystem(brain, harness, memory, Path.Combine(home, "logs", "agents.jsonl"), features: features);
             return new AppRuntime(home, pythonDir, pythonExe, bridge, memory, leases, approvals, prompts, features, harness, brain, agents);
         }
         catch

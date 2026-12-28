@@ -48,6 +48,7 @@ internal sealed class AgentsView : UserControl
         {
             Theme.Column("name", "Agent", 100, 80),
             Theme.Column("role", "Role", 105, 90),
+            Theme.Column("rank", "Rank", 75, 70),
             Theme.Column("team", "Team / Leader", 120, 90),
             Theme.Column("state", "State", 95, 80),
             Theme.Column("work", "Current work", 240, 120),
@@ -85,7 +86,7 @@ internal sealed class AgentsView : UserControl
         {
             var a = _cache[i];
             string team = a.TeamId == null ? (a.Leader != null ? "ad-hoc → " + a.Leader : "—") : (a.IsLeader ? a.TeamId + " ★ leader" : a.TeamId + " → " + (a.Leader ?? "?"));
-            _grid.Rows.Add(a.Name, a.Role.Replace('_', ' '), team, a.State, a.CurrentWork, a.LastVerifiedResult, a.FailedAttempts);
+            _grid.Rows.Add(a.Name, a.Role.Replace('_', ' '), string.IsNullOrWhiteSpace(a.Rank) ? AgentRoster.RankName(a.Role) : a.Rank, team, a.State, a.CurrentWork, a.LastVerifiedResult, a.FailedAttempts);
             _grid.Rows[i].Cells["state"].Style.ForeColor = Theme.StateColor(a.State);
             _grid.Rows[i].Cells["failed"].Style.ForeColor = a.FailedAttempts > 0 ? Theme.Amber : Theme.Dim;
             if (selected != null && a.Name.Equals(selected, StringComparison.OrdinalIgnoreCase)) selectIndex = i;
@@ -104,7 +105,7 @@ internal sealed class AgentsView : UserControl
         var a = Selected;
         if (a is null) { _detail.Text = "No agent selected."; return; }
         _detail.Text =
-            $"AGENT  {a.Name}   ({a.Role.Replace('_', ' ')})\r\n" +
+            $"AGENT  {a.Name}   ({a.Role.Replace('_', ' ')})   rank {a.Rank}\r\n" +
             $"Team   {(a.TeamId ?? "none")}{(a.IsLeader ? "   ★ team leader" : "")}     Leader   {(a.Leader ?? "—")}\r\n" +
             $"State  {a.State}{(a.IsBusy ? " (busy)" : "")}     Waiting on   {(string.IsNullOrWhiteSpace(a.WaitingOn) ? "—" : a.WaitingOn)}     Failed tries   {a.FailedAttempts}\r\n" +
             $"Work   {(string.IsNullOrWhiteSpace(a.CurrentWork) ? "—" : a.CurrentWork)}\r\n" +

@@ -30,6 +30,10 @@ class Usage:
     observed_remaining_requests: int | None = None
     observed_remaining_tokens: int | None = None
     observed_reset_at: float | None = None
+    # D2: current 60-second window, for RPM and TPM limits.
+    minute_start: float = 0.0
+    minute_requests: int = 0
+    minute_tokens: int = 0
 
 
 @dataclass
@@ -39,6 +43,7 @@ class KeyHealth:
     last_used: float = 0.0
     last_error: str = ""
     success_streak: int = 0
+    failure_streak: int = 0
 
 
 @dataclass
@@ -71,17 +76,39 @@ class QuotaLedger:
         return ledger
 
 
-def _limit(provider: dict[str, Any], model: str, field_name: str) -> float | None:
-    """Manual limits are optional for direct providers and ignored for managed quotas."""
-    if provider.get("managed_quotas"):
-        return None
-    limits = provider.get("limits") or {}
-    model_limits = (limits.get("models") or {}).get(model) or {}
-    value = model_limits.get(field_name, limits.get(field_name))
+def _number_limit(value: Any) -> float | None:
     try:
         return float(value) if value is not None else None
     except (TypeError, ValueError):
         return None
+
+
+def _find_key(provider: dict[str, Any], key_id: str | None) -> dict[str, Any] | None:
+    if not key_id or key_id == "__none__":
+        return None
+    for key in provider.get("keys") or []:
+        if str(key.get("id")) == str(key_id):
+            return key
+    return None
+
+
+def _limit(provider: dict[str, Any], model: str, field_name: str, key_id: str | None = None) -> float | None:
+    """Manual limits are optional for direct providers and ignored for managed quotas.
+
+    D2: a key can carry its own limits; they win over the provider limits.
+    """
+    if provider.get("managed_quotas"):
+        return None
+    key = _find_key(provider, key_id)
+    if key is not None and isinstance(key.get("limits"), dict):
+        key_limits = key["limits"]
+        key_models = (key_limits.get("models") or {}).get(model) or {}
+        value = _number_limit(key_models.get(field_name, key_limits.get(field_name)))
+        if value is not None:
+            return value
+    limits = provider.get("limits") or {}
+    model_limits = (limits.get("models") or {}).get(model) or {}
+    return _number_limit(model_limits.get(field_name, limits.get(field_name)))
 
 
 def number(value: Any) -> float | None:
@@ -159,12 +186,21 @@ class QuotaTracker:
     def health(self, provider_id: str, key_id: str) -> KeyHealth:
         return self.ledger.health.setdefault(self.hkey(provider_id, key_id), KeyHealth())
 
+    @staticmethod
+    def _roll_minute(u: Usage, now: float) -> None:
+        """Start a new 60-second window when the old one has passed."""
+        if u.minute_start <= 0 or now - u.minute_start >= 60.0:
+            u.minute_start = now
+            u.minute_requests = 0
+            u.minute_tokens = 0
+
     def is_available(self, provider: dict[str, Any], key_id: str, model: str, now: float | None = None, est_tokens: int = 512) -> bool:
         now = self.clock() if now is None else now
         h = self.ledger.health.get(self.hkey(provider["id"], key_id))
         if h and h.cooldown_until > now:
             return False
         u = self._usage(provider["id"], key_id, model)
+        self._roll_minute(u, now)
         if u.observed_reset_at is not None and u.observed_reset_at <= now:
             u.observed_remaining_requests = None
             u.observed_remaining_tokens = None
@@ -173,8 +209,17 @@ class QuotaTracker:
             return False
         if u.observed_remaining_tokens is not None and u.observed_remaining_tokens < est_tokens:
             return False
-        limit_requests = _limit(provider, model, "requests")
-        limit_tokens = _limit(provider, model, "tokens")
+        limit_rpm = _limit(provider, model, "rpm", key_id)
+        limit_rpd = _limit(provider, model, "rpd", key_id)
+        limit_tpm = _limit(provider, model, "tpm", key_id)
+        if limit_rpm is not None and u.minute_requests >= limit_rpm:
+            return False
+        if limit_rpd is not None and u.requests >= limit_rpd:
+            return False
+        if limit_tpm is not None and u.minute_tokens + est_tokens > limit_tpm:
+            return False
+        limit_requests = _limit(provider, model, "requests", key_id)
+        limit_tokens = _limit(provider, model, "tokens", key_id)
         if limit_requests is not None and u.requests >= limit_requests:
             return False
         if limit_tokens is not None and u.input_tokens + u.output_tokens + est_tokens > limit_tokens:
@@ -191,15 +236,23 @@ class QuotaTracker:
             if h.reason:
                 score -= 0.1
         if u and u.observed_remaining_requests is not None:
-            base = _limit(provider, model, "requests")
+            base = _limit(provider, model, "requests", key_id)
             if base and base > 0:
                 score = min(score, max(0.0, u.observed_remaining_requests / base))
             elif u.observed_remaining_requests <= 0:
                 score = 0.0
-        limit_requests = _limit(provider, model, "requests")
+        now = self.clock()
+        fresh_minute = bool(u and u.minute_start and now - u.minute_start < 60.0)
+        minute_requests = u.minute_requests if fresh_minute else 0
+        minute_tokens = u.minute_tokens if fresh_minute else 0
+        for field_name, used in (("rpm", minute_requests), ("rpd", u.requests if u else 0), ("tpm", minute_tokens)):
+            limit = _limit(provider, model, field_name, key_id)
+            if limit and limit > 0:
+                score = min(score, max(0.0, 1.0 - used / limit))
+        limit_requests = _limit(provider, model, "requests", key_id)
         if limit_requests and limit_requests > 0 and u:
             score = min(score, max(0.0, 1.0 - u.requests / limit_requests))
-        limit_tokens = _limit(provider, model, "tokens")
+        limit_tokens = _limit(provider, model, "tokens", key_id)
         if limit_tokens and limit_tokens > 0 and u:
             score = min(score, max(0.0, 1.0 - (u.input_tokens + u.output_tokens) / limit_tokens))
         return max(0.0, min(1.0, score))
@@ -209,12 +262,18 @@ class QuotaTracker:
 
     def record_success(self, provider_id: str, key_id: str, model: str, input_tokens: int, output_tokens: int, cost_usd: float = 0.0, latency_s: float | None = None) -> None:
         u = self._usage(provider_id, key_id, model)
+        self._roll_minute(u, self.clock())
         u.requests += 1
-        u.input_tokens += max(0, int(input_tokens))
-        u.output_tokens += max(0, int(output_tokens))
+        u.minute_requests += 1
+        in_tok = max(0, int(input_tokens))
+        out_tok = max(0, int(output_tokens))
+        u.input_tokens += in_tok
+        u.output_tokens += out_tok
+        u.minute_tokens += in_tok + out_tok
         u.cost_usd += max(0.0, float(cost_usd))
         h = self.health(provider_id, key_id)
         h.success_streak += 1
+        h.failure_streak = 0
         h.last_error = ""
         if latency_s is not None:
             k = f"{provider_id}\x1f{model}"
@@ -225,10 +284,13 @@ class QuotaTracker:
     def record_failure(self, provider_id: str, key_id: str, model: str, reason: str, cooldown_s: float = 0.0, count_request: bool = True) -> None:
         if count_request and model:
             u = self._usage(provider_id, key_id, model)
+            self._roll_minute(u, self.clock())
             u.failed_requests += 1
+            u.minute_requests += 1
         h = self.health(provider_id, key_id)
         h.last_error = reason[:200]
         h.success_streak = 0
+        h.failure_streak += 1
         if cooldown_s > 0:
             h.cooldown_until = max(h.cooldown_until, self.clock() + cooldown_s)
             h.reason = reason[:80]
@@ -297,6 +359,7 @@ class QuotaTracker:
 
     def _row(self, provider: dict[str, Any], key_id: str, model: str, u: Usage | None, h: KeyHealth | None, now: float) -> dict[str, Any]:
         u = u or Usage(day=utc_day(now))
+        fresh_minute = bool(u.minute_start and now - u.minute_start < 60.0)
         return {
             "provider_id": provider["id"],
             "key_id": key_id,
@@ -305,6 +368,8 @@ class QuotaTracker:
             "failed_requests": u.failed_requests,
             "input_tokens": u.input_tokens,
             "output_tokens": u.output_tokens,
+            "minute_requests": u.minute_requests if fresh_minute else 0,
+            "minute_tokens": u.minute_tokens if fresh_minute else 0,
             "cost_usd": round(u.cost_usd, 6),
             "day": u.day,
             "cooldown_until": h.cooldown_until if h and h.cooldown_until > now else 0,
@@ -312,6 +377,9 @@ class QuotaTracker:
             "remaining_requests": u.observed_remaining_requests,
             "remaining_tokens": u.observed_remaining_tokens,
             "managed": bool(provider.get("managed_quotas")),
-            "limit_requests": _limit(provider, model, "requests"),
-            "limit_tokens": _limit(provider, model, "tokens"),
+            "limit_requests": _limit(provider, model, "requests", key_id),
+            "limit_tokens": _limit(provider, model, "tokens", key_id),
+            "limit_rpm": _limit(provider, model, "rpm", key_id),
+            "limit_rpd": _limit(provider, model, "rpd", key_id),
+            "limit_tpm": _limit(provider, model, "tpm", key_id),
         }

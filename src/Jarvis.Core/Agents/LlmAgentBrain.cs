@@ -12,13 +12,22 @@ public interface IAiChat
     Task<string> ChatAsync(IReadOnlyList<AiChatMessage> messages, string? model = null, string? provider = null, CancellationToken ct = default);
 }
 
+/// <summary>D4: a chat client that accepts a purpose (role, or easy/hard) so routing can pick a model for it.</summary>
+public interface IPurposeAwareChat
+{
+    Task<string> ChatAsync(IReadOnlyList<AiChatMessage> messages, string? model, string? provider, string? purpose, CancellationToken ct = default);
+}
+
 /// <summary>Sends chat requests through the sidecar, which owns provider routing and quota handling.</summary>
-public sealed class BridgeAiChat : IAiChat
+public sealed class BridgeAiChat : IAiChat, IPurposeAwareChat
 {
     private readonly BridgeClient _bridge;
     public BridgeAiChat(BridgeClient bridge) { _bridge = bridge; }
 
-    public async Task<string> ChatAsync(IReadOnlyList<AiChatMessage> messages, string? model = null, string? provider = null, CancellationToken ct = default)
+    public Task<string> ChatAsync(IReadOnlyList<AiChatMessage> messages, string? model = null, string? provider = null, CancellationToken ct = default)
+        => ChatAsync(messages, model, provider, null, ct);
+
+    public async Task<string> ChatAsync(IReadOnlyList<AiChatMessage> messages, string? model, string? provider, string? purpose, CancellationToken ct = default)
     {
         var parameters = new Dictionary<string, object?>
         {
@@ -26,6 +35,7 @@ public sealed class BridgeAiChat : IAiChat
         };
         if (!string.IsNullOrWhiteSpace(model)) parameters["model"] = model;
         if (!string.IsNullOrWhiteSpace(provider)) parameters["provider"] = provider;
+        if (!string.IsNullOrWhiteSpace(purpose)) parameters["purpose"] = purpose;
         var data = await _bridge.CallAsync("ai.chat", parameters, TimeSpan.FromSeconds(150), ct).ConfigureAwait(false);
         return data.ValueKind == JsonValueKind.Object && data.TryGetProperty("content", out var content) && content.ValueKind == JsonValueKind.String ? content.GetString() ?? "" : "";
     }
@@ -54,16 +64,26 @@ public sealed class LlmAgentBrain : IAgentBrain
     public async Task<AgentDecision> DecideAsync(AgentTurnContext context, CancellationToken ct = default)
     {
         var messages = BuildMessages(context, _features);
-        string reply = await _chat.ChatAsync(messages, _model, _provider, ct).ConfigureAwait(false);
+        // D4: each role gets its own purpose, so routing.model_preferences can pick a model per role.
+        string? purpose = _features.IsEnabled("D4") ? PurposeFor(context.Profile.Role) : null;
+        string reply = await ChatAsync(messages, purpose, ct).ConfigureAwait(false);
         if (TryParse(reply, out var decision)) return decision;
         var repair = new List<AiChatMessage>(messages)
         {
             new("assistant", reply),
             new("user", "Your previous reply was not a single valid JSON object. Reply again with ONLY the JSON object, no markdown fences, no commentary."),
         };
-        string second = await _chat.ChatAsync(repair, _model, _provider, ct).ConfigureAwait(false);
+        string second = await ChatAsync(repair, purpose, ct).ConfigureAwait(false);
         if (TryParse(second, out decision)) return decision;
         throw new InvalidOperationException("The model did not return a valid agent decision. Try again or switch model.");
+    }
+
+    public static string PurposeFor(string? role) => string.IsNullOrWhiteSpace(role) ? "chef" : role.Trim().ToLowerInvariant();
+
+    private Task<string> ChatAsync(List<AiChatMessage> messages, string? purpose, CancellationToken ct)
+    {
+        if (purpose != null && _chat is IPurposeAwareChat aware) return aware.ChatAsync(messages, _model, _provider, purpose, ct);
+        return _chat.ChatAsync(messages, _model, _provider, ct);
     }
 
     public static bool TryParse(string reply, out AgentDecision decision)
@@ -173,6 +193,15 @@ public sealed class LlmAgentBrain : IAgentBrain
         if (flags.IsEnabled("E2")) sb.AppendLine("- E2 saved skills: skill.run {name} replays a saved skill step by step without a model; each step keeps its own risk check and read-back. skill.record {name,steps:[{method,target,args,expect,risk}],site?,goal?,overwrite?} saves a reusable skill; a step can use \"$tab\" as tab_id to mean the tab from the step before. skill.list {} lists saved skills. Never put skill.run inside a skill.");
         if (flags.IsEnabled("E3") && flags.IsEnabled("E2")) sb.AppendLine("- E3 teach by demonstration: the user can capture your verified browser, desktop, terminal, file and Office steps as a skill from the Skills panel; use skill.run {name} later to replay it.");
         if (flags.IsEnabled("E4")) sb.AppendLine("- E4 fix knowledge: when one method fails and a later method works, the harness remembers the fix and tries it before other fallbacks next time. History also appears in the episode list; it is not a new order.");
+        if (flags.IsEnabled("C2"))
+        {
+            var perms = AgentRoster.PermissionsFor(p.Role);
+            string allowed = perms.AllowedTools.Contains("*") ? "all tools" : string.Join(", ", perms.AllowedTools);
+            sb.AppendLine($"- C2 role limits: your role {p.Role} may use only these tools: {allowed}; up to {perms.MaxActionsPerTurn} actions and {perms.MaxSecondsPerTurn} seconds per turn. A tool outside your role fails. Ranks are Chef (principal), team leader, specialist, worker: you can assign tasks only to a teammate of equal or lower rank.");
+        }
+        if (flags.IsEnabled("C3")) sb.AppendLine("- C3 task dependencies: a delegation may include dependsOn:[taskId or exact title of an earlier task]. That task starts only after all its dependencies are done. Never create a dependency cycle.");
+        if (flags.IsEnabled("C6")) sb.AppendLine("- C6 web research and coding: web.search {query,max_results?} returns result titles, links and snippets; web.fetch {url,max_chars?,expect?} reads a public page as text (no login; private hosts are blocked). Use these for open research. For files or code, add a teammate with role coder in formTeam (it may use file.* and terminal.* tools).");
+        if (flags.IsEnabled("D4")) sb.AppendLine("- D4 model routing: each role and each easy or hard task routes to the model chosen in routing settings; just do the work well.");
         sb.AppendLine("Messages use kinds: task.update, status.reply, help.request, help.reply. Delegations send task.assign asynchronously; never wait in a loop for a reply. When delegating, include one delegation per teammate with a clear goal.");
 
         var messages = new List<AiChatMessage> { new("system", sb.ToString()) };
