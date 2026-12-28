@@ -10,7 +10,7 @@ namespace Jarvis.Core.Features;
 /// </summary>
 public sealed class FeatureFlags
 {
-    private static readonly HashSet<string> BuiltGroupDefaults = new(StringComparer.OrdinalIgnoreCase) { "H1", "H2", "H3", "H4", "H5", "B1", "B2", "B3", "B4", "B5", "B6", "B7" };
+    private static readonly HashSet<string> BuiltGroupDefaults = new(StringComparer.OrdinalIgnoreCase) { "H1", "H2", "H3", "H4", "H5", "B1", "B2", "B3", "B4", "B5", "B6", "B7", "A1", "A2", "A3", "A4", "A5", "A6", "A7", "A8" };
     private readonly IReadOnlyDictionary<string, bool>? _values;
 
     public FeatureFlags(IReadOnlyDictionary<string, bool>? values = null) { _values = values; }

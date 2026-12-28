@@ -141,12 +141,12 @@ class TargetingTests(unittest.TestCase):
         self.assertEqual(plan["order"][5]["point"], {"x": 100.0, "y": 200.0})
         self.assertEqual(plan["skipped"], [])
 
-    def test_vision_is_reported_as_not_built_and_bad_points_are_skipped(self):
+    def test_vision_off_and_bad_points_are_skipped(self):
         plan = targeting.build_plan(name="Go", dom=None, fallback_point={"x": 5000, "y": 1})
         steps = [s["step"] for s in plan["order"]]
         self.assertEqual(steps, ["ask"])
         skipped = {s["step"]: s["reason"] for s in plan["skipped"]}
-        self.assertIn("not built yet", skipped["vision"])
+        self.assertIn("Vision is off", skipped["vision"])
         self.assertIn("No fallback point", skipped["input"])
         self.assertIn("API", skipped["api"])
         self.assertIn("saved skill", skipped["skill"])
@@ -216,7 +216,7 @@ class ServiceTests(unittest.TestCase):
         self.assertEqual(out["order"][2]["method"], "browser.click")
         self.assertEqual(out["order"][4]["point"], {"x": 5.0, "y": 6.0})
         skipped = {s["step"]: s["reason"] for s in out["skipped"]}
-        self.assertIn("not built yet", skipped["vision"])
+        self.assertIn("Vision is off", skipped["vision"])
 
     def test_extract_table_exports_csv_and_xlsx_and_rejects_unknown_format(self):
         service = self._service(_FakeBrowser())

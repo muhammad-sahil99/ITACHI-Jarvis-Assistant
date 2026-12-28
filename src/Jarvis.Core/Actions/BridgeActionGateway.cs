@@ -48,7 +48,17 @@ public sealed class BridgeActionGateway : IActionGateway
                 bool ok = IsOk(data);
                 return new ActionResult(ok, Detail(data, ok ? $"{parts[1]} {parts[2]} completed. Waiting for read-back." : $"{parts[1]} {parts[2]} did not complete."), data, ok ? null : "connector_failed");
             }
-            if (method.StartsWith("browser.", StringComparison.Ordinal) || method.StartsWith("desktop.", StringComparison.Ordinal))
+            if (method == "ai.vision")
+            {
+                var data = await _bridge.CallAsync("ai.vision", args, TimeSpan.FromSeconds(180), ct).ConfigureAwait(false);
+                bool ok = IsOk(data);
+                string content = data.ValueKind == JsonValueKind.Object && data.TryGetProperty("content", out var c) && c.ValueKind == JsonValueKind.String ? c.GetString() ?? "" : "";
+                bool answered = ok && content.Length > 0;
+                return new ActionResult(answered, answered ? "Vision model answered." : "Vision model returned no answer.", data, answered ? null : "vision_failed");
+            }
+            if (method.StartsWith("browser.", StringComparison.Ordinal) || method.StartsWith("desktop.", StringComparison.Ordinal)
+                || method.StartsWith("terminal.", StringComparison.Ordinal) || method.StartsWith("file.", StringComparison.Ordinal)
+                || method.StartsWith("office.", StringComparison.Ordinal))
             {
                 var data = await _bridge.CallAsync("automation.execute", new Dictionary<string, object?> { ["method"] = method, ["args"] = args }, TimeSpan.FromSeconds(240), ct).ConfigureAwait(false);
                 bool ok = IsOk(data);
@@ -59,7 +69,7 @@ public sealed class BridgeActionGateway : IActionGateway
         {
             return new ActionResult(false, e.Message, default, e.Code);
         }
-        return new ActionResult(false, $"Unknown action method '{action.Method}'. Use browser.*, desktop.*, connector.<id>.<action> or memory.*.", default, "unknown_method");
+        return new ActionResult(false, $"Unknown action method '{action.Method}'. Use browser.*, desktop.*, terminal.*, file.*, office.*, connector.<id>.<action> or memory.*.", default, "unknown_method");
     }
 
     public async Task<VerificationResult> VerifyAsync(PlannedAction action, ActionResult execution, CancellationToken ct = default)
@@ -79,6 +89,11 @@ public sealed class BridgeActionGateway : IActionGateway
                 bool unverifiable = data.ValueKind == JsonValueKind.Object && ((data.TryGetProperty("unverifiable", out var u) && u.ValueKind == JsonValueKind.True) || (data.TryGetProperty("raw", out var raw) && raw.ValueKind == JsonValueKind.Object && raw.TryGetProperty("unverifiable", out var ru) && ru.ValueKind == JsonValueKind.True));
                 VerificationState state = unverifiable || StateText(data) == "unknown" ? VerificationState.Unknown : (verified ? VerificationState.Verified : VerificationState.Failed);
                 return new VerificationResult(verified, Detail(data, verified ? "Read-back confirmed the result." : "Read-back did not confirm the result."), data, state);
+            }
+            if (method == "ai.vision")
+            {
+                bool answered = execution.Ok && execution.Data.ValueKind == JsonValueKind.Object && execution.Data.TryGetProperty("content", out var vc) && vc.ValueKind == JsonValueKind.String && (vc.GetString()?.Length ?? 0) > 0;
+                return answered ? new VerificationResult(true, "Read-only vision answer received.", execution.Data) : VerificationResult.FailedResult("The vision model did not return an answer.");
             }
             if (method.StartsWith("browser.", StringComparison.Ordinal))
             {
@@ -110,6 +125,27 @@ public sealed class BridgeActionGateway : IActionGateway
                 bool verified = data.ValueKind == JsonValueKind.Object && data.TryGetProperty("verified", out var v) && v.ValueKind == JsonValueKind.True;
                 VerificationState state = verified ? VerificationState.Verified : (StateText(data) == "unknown" ? VerificationState.Unknown : VerificationState.Failed);
                 return new VerificationResult(verified, verified ? "Desktop read-back confirmed the expected window state." : "Desktop read-back did not confirm the expected window state. Add expect.title_contains for a real check.", data, state);
+            }
+            if (method.StartsWith("terminal.", StringComparison.Ordinal) || method.StartsWith("file.", StringComparison.Ordinal) || method.StartsWith("office.", StringComparison.Ordinal))
+            {
+                string prefix = method.Split('.', 2)[0];
+                var verifyArgs = new Dictionary<string, object?>
+                {
+                    ["method"] = method,
+                    ["call_args"] = args,
+                    ["expect"] = action.Expect ?? new Dictionary<string, object?>(),
+                    ["evidence"] = execution.Data,
+                };
+                var data = await _bridge.CallAsync("automation.verify", new Dictionary<string, object?> { ["method"] = prefix, ["args"] = verifyArgs }, TimeSpan.FromSeconds(180), ct).ConfigureAwait(false);
+                bool verified = data.ValueKind == JsonValueKind.Object && data.TryGetProperty("verified", out var v) && v.ValueKind == JsonValueKind.True;
+                string detail = verified ? "Read-back confirmed the result." : "Read-back did not confirm the result.";
+                if (data.ValueKind == JsonValueKind.Object && data.TryGetProperty("checks", out var checks) && checks.ValueKind == JsonValueKind.Array)
+                {
+                    var failed = checks.EnumerateArray().Where(c => !(c.TryGetProperty("ok", out var ok) && ok.ValueKind == JsonValueKind.True)).Select(c => c.TryGetProperty("name", out var n) ? n.GetString() : "check").ToList();
+                    if (failed.Count > 0) detail = "Read-back failed: " + string.Join(", ", failed) + ".";
+                }
+                VerificationState localState = verified ? VerificationState.Verified : (StateText(data) == "unknown" ? VerificationState.Unknown : VerificationState.Failed);
+                return new VerificationResult(verified, detail, data, localState);
             }
         }
         catch (BridgeException e)

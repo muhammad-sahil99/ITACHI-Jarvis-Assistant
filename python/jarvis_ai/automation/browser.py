@@ -176,7 +176,7 @@ _TAB_OPS = {
     "navigate", "click", "dom_click", "hover", "drag", "check", "type", "select", "upload",
     "canvas_click", "scroll", "press", "read", "diagnose", "extract_table",
     "extract_list", "extract_paginated", "watch_add", "network", "probe", "locate", "close_tab",
-    "tab_group", "history", "zoom",
+    "tab_group", "history", "zoom", "screenshot",
 }
 
 
@@ -267,7 +267,8 @@ class HumanBrowser:
     LEASE_TTL_S = 900.0
 
     def __init__(self, profile_dir: Path | str, headless: bool = False, timing: Timing = DEFAULT_TIMING, seed: int | None = None, max_tabs: int = 12,
-                 features: Callable[[str], bool] | None = None, emit: Callable[[str, Any], None] | None = None, pacing: PacingTable | None = None):
+                 features: Callable[[str], bool] | None = None, emit: Callable[[str, Any], None] | None = None, pacing: PacingTable | None = None,
+                 should_stop: Callable[[], bool] | None = None):
         self.profile_dir = Path(profile_dir)
         self.headless = headless
         self.timing = timing
@@ -275,6 +276,7 @@ class HumanBrowser:
         self._feature = features or (lambda _fid: True)
         self._emit = emit or (lambda _name, _data: None)
         self._pacing = pacing or PacingTable()
+        self._should_stop = should_stop or (lambda: False)
         self._rng = random.Random(seed) if seed is not None else random.SystemRandom()
         self._loop: asyncio.AbstractEventLoop | None = None
         self._thread: threading.Thread | None = None
@@ -608,6 +610,7 @@ class HumanBrowser:
 
     async def _guard(self, tab: Tab) -> None:
         """B7: pace the site, then stop on a security check instead of acting through it."""
+        self._check_stop()
         if not self._feature("B7"):
             return
         await self._pace(tab.page.url)
@@ -973,6 +976,7 @@ class HumanBrowser:
                 await tab.page.keyboard.press("Control+A")
                 await tab.page.keyboard.press("Backspace")
                 for chunk, delay in typing_plan(text, self._rng, self.timing):
+                    self._check_stop()
                     await asyncio.sleep(delay)
                     if chunk == "\n":
                         await tab.page.keyboard.press("Shift+Enter")
@@ -1583,7 +1587,24 @@ class HumanBrowser:
 
         return await asyncio.gather(*(one(op) for op in order))
 
+    def _check_stop(self) -> None:
+        if self._should_stop():
+            raise BrowserError("stopped", "JARVIS was stopped by the user.")
+
+    async def _screenshot(self, tab_id: str) -> dict[str, Any]:
+        """A2: save a PNG of the visible tab for vision input."""
+        tab = self._tab(tab_id)
+        async with tab.lock:
+            await self._pace(tab.page.url)
+            folder = self.profile_dir.parent.parent / "screens"
+            folder.mkdir(parents=True, exist_ok=True)
+            safe = "".join(ch for ch in tab_id if ch.isalnum() or ch in "-_") or "tab"
+            target = folder / f"browser-{safe}-{int(time.time() * 1000)}.png"
+            await tab.page.screenshot(path=str(target), full_page=False, type="png")
+        return {"ok": True, "method": "browser.screenshot", "tab_id": tab_id, "path": str(target)}
+
     async def _dispatch(self, op: dict[str, Any]) -> dict[str, Any]:
+        self._check_stop()
         name = str(op.get("op") or "")
         args = op.get("args") or {}
         if self._feature("B1") and name in _TAB_OPS and args.get("tab_id") is not None:
@@ -1662,6 +1683,8 @@ class HumanBrowser:
             return await self._claim_tab(args["tab_id"], args.get("worker"), args.get("ttl_s"))
         if name == "release_tab":
             return await self._release_tab(args["tab_id"], args.get("worker"))
+        if name == "screenshot":
+            return await self._screenshot(args["tab_id"])
         raise BrowserError("unknown_op", f"Unknown browser operation: {name}")
 
     async def _execute(self, op: dict[str, Any]) -> dict[str, Any]:

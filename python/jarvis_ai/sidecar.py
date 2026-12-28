@@ -11,7 +11,10 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__
-from .automation.service import BROWSER_OPS, DESKTOP_OPS, OP_FEATURES, ActionError, AutomationService, platform_summary
+from .automation.service import (
+    BROWSER_OPS, DESKTOP_OPS, DESKTOP_OP_FEATURES, FILE_OPS, FILE_OP_FEATURES, OFFICE_APPS,
+    OP_FEATURES, TERMINAL_OPS, ActionError, AutomationService, platform_summary,
+)
 from .bridge import BridgeError, BridgeServer
 from .config import ConfigStore, jarvis_home
 from .connectors.base import ConnectorError, ConnectorStatus
@@ -61,6 +64,7 @@ class Dispatcher:
             features=lambda fid: self._features().is_enabled(fid),
             api_lookup=lambda host, hint: self._api_lookup(host, hint),
             skill_lookup=lambda host, name: self._skill_lookup(host, name),
+            vision_lookup=self._vision_available,
         )
         self.voice = VoiceService(openai_key, self.home, transport=transport)
         self.connectors = ConnectorRegistry(
@@ -77,6 +81,8 @@ class Dispatcher:
             "automation.execute": self.automation_execute, "automation.verify": self.automation_verify,
             "automation.two_factor": self.automation_two_factor,
             "automation.capabilities": self.automation_capabilities,
+            "automation.stop": self.automation_stop, "automation.resume": self.automation_resume,
+            "automation.status": self.automation_status, "ai.vision": self.ai_vision,
             "connectors.list": lambda p: self.connectors.list(),
             "connectors.status": lambda p: self.connectors.status(self._str(p, "connector_id")),
             "connectors.connect": lambda p: self.connectors.connect(self._str(p, "connector_id"), p.get("args") or {}),
@@ -186,6 +192,96 @@ class Dispatcher:
             raise BridgeError("feature_disabled", "The H5 two-factor flow is switched off.")
         return self.automation.submit_two_factor(p)
 
+    # A8: the one global stop control. Routes only; never listed as a model tool.
+    def automation_stop(self, _p: dict[str, Any]) -> dict[str, Any]:
+        if not self._features().is_enabled("A8"):
+            raise BridgeError("feature_disabled", "The A8 feature switch is off.")
+        return self.automation.stop()
+
+    def automation_resume(self, _p: dict[str, Any]) -> dict[str, Any]:
+        if not self._features().is_enabled("A8"):
+            raise BridgeError("feature_disabled", "The A8 feature switch is off.")
+        return self.automation.resume()
+
+    def automation_status(self, _p: dict[str, Any]) -> dict[str, Any]:
+        if not self._features().is_enabled("A8"):
+            raise BridgeError("feature_disabled", "The A8 feature switch is off.")
+        return self.automation.stop_status()
+
+    # A2: send a note plus one image to a vision-capable model.
+    def _vision_available(self) -> bool:
+        try:
+            return bool(self.providers.candidates({"needs": {"vision": True}, "purpose": "vision"}))
+        except Exception:
+            return False
+
+    def ai_vision(self, p: dict[str, Any]) -> dict[str, Any]:
+        import base64
+        import binascii
+
+        if not self._features().is_enabled("A2"):
+            raise BridgeError("feature_disabled", "The A2 feature switch is off.")
+        prompt = p.get("prompt")
+        if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > 4000:
+            raise BridgeError("bad_request", "prompt must be text of 1 to 4000 characters.")
+        from .automation.images import ImageError, SUPPORTED_MIMES, mime_for_path
+
+        image_path = p.get("image_path") or p.get("path")
+        image_b64 = p.get("image_base64")
+        mime = str(p.get("mime") or "").strip().lower()
+        raw = b""
+        try:
+            if p.get("capture") or (not image_path and not image_b64):
+                raw = self.automation.screen_png()
+                mime = "image/png"
+            elif image_path:
+                path = Path(str(image_path)).expanduser()
+                if not path.is_file():
+                    raise BridgeError("not_found", f"Image not found: {path.name}")
+                if path.stat().st_size > 8_000_000:
+                    raise BridgeError("too_large", "The image is larger than 8 MB.")
+                raw = path.read_bytes()
+                if mime not in SUPPORTED_MIMES:
+                    mime = mime_for_path(path)
+            else:
+                if mime not in SUPPORTED_MIMES:
+                    raise BridgeError("bad_request", "mime must be image/png, image/jpeg, image/webp or image/gif.")
+                if not isinstance(image_b64, str) or len(image_b64) > 12_000_000:
+                    raise BridgeError("bad_request", "image_base64 is missing or too large.")
+                try:
+                    raw = base64.b64decode(image_b64, validate=True)
+                except (binascii.Error, ValueError) as exc:
+                    raise BridgeError("bad_request", "image_base64 is not valid base64.") from exc
+        except ImageError as exc:
+            raise BridgeError("bad_request", str(exc)) from exc
+        except ActionError as exc:
+            raise BridgeError(exc.code, exc.message) from exc
+        except OSError as exc:
+            raise BridgeError("read_failed", f"The image could not be read: {type(exc).__name__}") from exc
+        if not raw:
+            raise BridgeError("bad_request", "The image is empty.")
+        if len(raw) > 8_000_000:
+            raise BridgeError("too_large", "The image is larger than 8 MB.")
+        encoded = base64.b64encode(raw).decode("ascii")
+        messages = [{"role": "user", "content": prompt.strip(), "images": [{"mime": mime, "data": encoded}]}]
+        try:
+            max_tokens = int(p.get("max_tokens") or 1024)
+        except (TypeError, ValueError) as exc:
+            raise BridgeError("bad_request", "max_tokens must be an integer.") from exc
+        params: dict[str, Any] = {
+            "messages": messages, "needs": {"vision": True}, "purpose": str(p.get("purpose") or "vision"),
+            "max_tokens": max_tokens,
+        }
+        for key in ("model", "provider_id", "temperature", "timeout"):
+            if p.get(key) is not None:
+                params[key] = p[key]
+        response = self.providers.chat(params)
+        return {
+            "ok": True, "content": response.get("content", ""), "provider_id": response.get("provider_id"),
+            "provider": response.get("provider"), "model": response.get("model"), "usage": response.get("usage"),
+            "latency_ms": response.get("latency_ms"), "image_mime": mime, "image_bytes": len(raw),
+        }
+
     # ---------- switches and real tool names ----------
     def _make_feature_store(self) -> FeatureStore | None:
         return None
@@ -276,14 +372,23 @@ class Dispatcher:
 
     def tools_list(self, _p: dict[str, Any]) -> dict[str, Any]:
         """Every action the agent may name, taken from the real dispatch tables."""
+        features = self._features()
         return {
-            "browser": [f"browser.{op}" for op in BROWSER_OPS if op not in OP_FEATURES or self._features().is_enabled(OP_FEATURES[op])],
-            "desktop": [f"desktop.{op}" for op in DESKTOP_OPS],
+            "browser": [f"browser.{op}" for op in BROWSER_OPS if op not in OP_FEATURES or features.is_enabled(OP_FEATURES[op])],
+            "desktop": [f"desktop.{op}" for op in DESKTOP_OPS if op not in DESKTOP_OP_FEATURES or features.is_enabled(DESKTOP_OP_FEATURES[op])],
+            "terminal": [f"terminal.{op}" for op in TERMINAL_OPS] if features.is_enabled("A4") else [],
+            "file": [f"file.{op}" for op in FILE_OPS if features.is_enabled(FILE_OP_FEATURES[op])],
+            "office": [f"office.{app}" for app in OFFICE_APPS] if features.is_enabled("A7") else [],
+            "ai": ["ai.vision"] if features.is_enabled("A2") else [],
             "connectors": {cid: [f"connector.{cid}.{action}" for action in actions] for cid, actions in self.connectors.actions().items()},
             "memory": ["memory.remember", "memory.forget"],
         }
 
     def shutdown(self, _p: dict[str, Any]) -> dict[str, Any]:
+        try:
+            self.automation.close()
+        except Exception:
+            pass
         try:
             self.connectors.close()
         except Exception:

@@ -13,8 +13,14 @@ public sealed class MainForm : Form
     private const int WM_NCLBUTTONDOWN = 0x00A1;
     private const int HTCAPTION = 2, HTCLIENT = 1, HTLEFT = 10, HTRIGHT = 11, HTTOP = 12, HTTOPLEFT = 13, HTTOPRIGHT = 14, HTBOTTOM = 15, HTBOTTOMLEFT = 16, HTBOTTOMRIGHT = 17;
 
+    private const int WM_HOTKEY = 0x0312;
+    private const uint MOD_ALT = 0x0001, MOD_CONTROL = 0x0002;
+    private const int STOP_HOTKEY_ID = 0x4A56;
+
     [DllImport("user32.dll")] private static extern bool ReleaseCapture();
     [DllImport("user32.dll")] private static extern IntPtr SendMessage(IntPtr hWnd, int msg, int wParam, IntPtr lParam);
+    [DllImport("user32.dll")] private static extern bool RegisterHotKey(IntPtr hWnd, int id, uint fsModifiers, uint vk);
+    [DllImport("user32.dll")] private static extern bool UnregisterHotKey(IntPtr hWnd, int id);
 
     private readonly AppRuntime _runtime;
     private readonly Dictionary<string, NavButton> _nav = new();
@@ -23,7 +29,10 @@ public sealed class MainForm : Form
     private readonly AgentsView _agentsView;
     private readonly TeamsView _teamsView;
     private readonly UsageView _usageView;
+    private readonly TerminalView _terminalView;
     private readonly ActivityView _activity;
+    private readonly GlowButton _stopAllButton;
+    private bool _stopped;
     private readonly AgentRosterList _roster = new();
     private readonly TableLayoutPanel _centerLayout = new();
     private readonly Label _topStatus = Theme.MakeLabel("● CONNECTING", Theme.SmallBold, Theme.Amber);
@@ -93,13 +102,18 @@ public sealed class MainForm : Form
         btnMin.Click += (_, _) => WindowState = FormWindowState.Minimized;
         btnMax.Click += (_, _) => ToggleMaximize();
         btnClose.Click += (_, _) => Close();
-        top.Controls.AddRange(new Control[] { brand, slash, chip, _topStatus, btnMin, btnMax, btnClose });
+        // A8: global instant stop. Ctrl+Alt+S works from any window while JARVIS runs.
+        _stopAllButton = new GlowButton("STOP", ButtonKind.Danger, 88);
+        _stopAllButton.Click += async (_, _) => await ToggleStopAsync();
+        top.Controls.AddRange(new Control[] { brand, slash, chip, _topStatus, _stopAllButton, btnMin, btnMax, btnClose });
         top.Resize += (_, _) =>
         {
             btnClose.Location = new Point(top.Width - btnClose.Width, 0);
             btnMax.Location = new Point(btnClose.Left - btnMax.Width, 0);
             btnMin.Location = new Point(btnMax.Left - btnMin.Width, 0);
-            _topStatus.Location = new Point(Math.Max(370, btnMin.Left - _topStatus.Width - 14), 17);
+            int statusLeft = Math.Max(370, btnMin.Left - _topStatus.Width - 14);
+            _topStatus.Location = new Point(statusLeft, 17);
+            _stopAllButton.Location = new Point(Math.Max(280, statusLeft - _stopAllButton.Width - 10), 10);
         };
         foreach (var drag in new Control[] { top, brand, slash, chip, _topStatus }) EnableDrag(drag);
 
@@ -116,7 +130,7 @@ public sealed class MainForm : Form
         railCard.Controls.Add(railTitle);
         var sections = new (string Name, string Glyph)[]
         {
-            ("Chat", "◆"), ("Agents", "●"), ("Teams", "◌"), ("Connectors", "⇄"), ("Models", "◇"), ("Usage", "▦"), ("Activity", "≡"),
+            ("Chat", "◆"), ("Agents", "●"), ("Teams", "◌"), ("Terminal", ">_"), ("Connectors", "⇄"), ("Models", "◇"), ("Usage", "▦"), ("Activity", "≡"),
         };
         int y = 32;
         foreach (var (name, glyph) in sections)
@@ -218,10 +232,11 @@ public sealed class MainForm : Form
         var connectorsView = new ConnectorsView(_runtime, _activity.Add, SetStatus);
         var modelsView = new ModelsView(_runtime, _activity.Add);
         _usageView = new UsageView(_runtime, SetStatus);
+        _terminalView = new TerminalView(_runtime, text => _activity.Add("terminal", text), SetStatus);
         foreach (var (name, view) in new (string, Control)[]
         {
-            ("Chat", _chat), ("Agents", _agentsView), ("Teams", _teamsView), ("Connectors", connectorsView),
-            ("Models", modelsView), ("Usage", _usageView), ("Activity", _activity),
+            ("Chat", _chat), ("Agents", _agentsView), ("Teams", _teamsView), ("Terminal", _terminalView),
+            ("Connectors", connectorsView), ("Models", modelsView), ("Usage", _usageView), ("Activity", _activity),
         })
         {
             view.Dock = DockStyle.Fill;
@@ -327,6 +342,7 @@ public sealed class MainForm : Form
         if (section == "Agents") _agentsView.RefreshData(true);
         else if (section == "Teams") _teamsView.RefreshData(true);
         else if (section == "Usage") _ = _usageView.RefreshAsync();
+        else if (section == "Terminal") _ = _terminalView.RefreshAsync();
         else if (section == "Chat") RefreshAgents(true);
     }
 
@@ -514,9 +530,53 @@ public sealed class MainForm : Form
     }
 
     // ---------- window plumbing ----------
+    protected override void OnHandleCreated(EventArgs e)
+    {
+        base.OnHandleCreated(e);
+        try { RegisterHotKey(Handle, STOP_HOTKEY_ID, MOD_CONTROL | MOD_ALT, (uint)Keys.S); } catch { }
+    }
+
+    protected override void OnHandleDestroyed(EventArgs e)
+    {
+        try { UnregisterHotKey(Handle, STOP_HOTKEY_ID); } catch { }
+        base.OnHandleDestroyed(e);
+    }
+
+    private async Task StopNowAsync()
+    {
+        bool ok = await _runtime.StopAllAsync();
+        if (IsDisposed) return;
+        if (!ok)
+        {
+            _activity.Add("stop", "STOP did not reach the sidecar.");
+            SetStatus("STOP did not reach the sidecar.");
+            return;
+        }
+        _stopped = true;
+        _stopAllButton.Text = "RESUME";
+        _activity.Add("stop", "STOP pressed. All control is halted.");
+        SetStatus("STOPPED: all control is halted. Press RESUME to continue.");
+    }
+
+    private async Task ToggleStopAsync()
+    {
+        if (!_stopped) { await StopNowAsync(); return; }
+        bool ok = await _runtime.ResumeAllAsync();
+        if (IsDisposed || !ok) return;
+        _stopped = false;
+        _stopAllButton.Text = "STOP";
+        _activity.Add("stop", "Control resumed.");
+        SetStatus("Control resumed.");
+    }
+
     protected override void WndProc(ref Message m)
     {
         base.WndProc(ref m);
+        if (m.Msg == WM_HOTKEY && (int)m.WParam == STOP_HOTKEY_ID)
+        {
+            _ = StopNowAsync();
+            return;
+        }
         if (m.Msg != WM_NCHITTEST || WindowState != FormWindowState.Normal || (int)m.Result != HTCLIENT) return;
         Point p = PointToClient(Cursor.Position);
         const int grip = 7;

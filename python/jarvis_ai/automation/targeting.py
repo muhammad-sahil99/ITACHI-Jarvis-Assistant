@@ -59,9 +59,9 @@ def build_plan(*, host: str = "", name: str = "", challenge: dict[str, Any] | No
         else:
             skipped.append({"step": "network", "reason": "No matching request was captured in this tab."})
         if vision:
-            order.append({"step": "vision", "reason": "Use a screenshot with a vision-capable model."})
+            order.append({"step": "vision", "method": "ai.vision", "reason": "Save a screenshot with browser.screenshot, then send its path to ai.vision {prompt, image_path}."})
         else:
-            skipped.append({"step": "vision", "reason": "Vision input is not built yet (group A)."})
+            skipped.append({"step": "vision", "reason": "Vision is off or no vision-capable model has a key. Enable A2 and add a vision model key."})
         point = _valid_point(fallback_point)
         if point:
             order.append({"step": "input", "method": "desktop.click", "point": point})

@@ -18,6 +18,7 @@ from .config import ConfigStore, key_hint, redact
 from .quota import QuotaTracker, number
 
 ANTHROPIC_VERSION = "2023-06-01"
+SUPPORTED_IMAGE_MIMES = ("image/png", "image/jpeg", "image/webp", "image/gif")
 
 
 @dataclass
@@ -97,7 +98,27 @@ def _retry_after(headers: dict[str, str]) -> float | None:
 
 def _estimate_tokens(messages: list[dict[str, Any]]) -> int:
     chars = sum(len(str(m.get("content", ""))) for m in messages)
-    return max(1, chars // 4)
+    images = sum(len(m.get("images") or []) for m in messages if isinstance(m.get("images"), list))
+    return max(1, chars // 4 + images * 1500)
+
+
+def validate_message_images(messages: list[dict[str, Any]]) -> None:
+    """A2: check user images before any provider call. Up to 4 images per message."""
+    for m in messages:
+        images = m.get("images")
+        if images is None:
+            continue
+        if not isinstance(images, list) or len(images) > 4:
+            raise ProviderError("bad_request", "A message can carry up to 4 images.")
+        for img in images:
+            if not isinstance(img, dict):
+                raise ProviderError("bad_request", "Each image needs mime and data.")
+            mime = str(img.get("mime") or "").strip().lower()
+            data = img.get("data")
+            if mime not in SUPPORTED_IMAGE_MIMES:
+                raise ProviderError("bad_request", "Images must be PNG, JPEG, WebP or GIF.")
+            if not isinstance(data, str) or not data or len(data) > 12_000_000 or any(not (ch.isalnum() or ch in "+/=\r\n") for ch in data):
+                raise ProviderError("bad_request", "The image data is not valid base64.")
 
 
 def _vision_heuristic(model: str) -> bool:
@@ -360,6 +381,13 @@ class ProviderService:
         messages = params.get("messages")
         if not isinstance(messages, list) or not messages or any(not isinstance(m, dict) or "role" not in m for m in messages):
             raise ProviderError("bad_request", "messages must be a non-empty list of role/content objects.")
+        validate_message_images(messages)
+        if any(m.get("images") for m in messages):
+            # A message with an image always needs a vision-capable model.
+            params = dict(params)
+            needs = dict(params.get("needs") or {})
+            needs["vision"] = True
+            params["needs"] = needs
         candidates = self.candidates(params)
         if not candidates:
             ready = [p for p in self.config["providers"] if p.get("enabled") and (p.get("keys") or not p.get("requires_key", True)) and p.get("models")]
@@ -473,14 +501,30 @@ class ProviderService:
                 url = base + "/messages"
                 headers = {"x-api-key": key["value"], "anthropic-version": ANTHROPIC_VERSION}
                 system = "\n\n".join(str(m.get("content", "")) for m in messages if m.get("role") == "system")
-                turns: list[dict[str, str]] = []
+                turns: list[dict[str, Any]] = []
                 for m in messages:
                     role = "assistant" if m.get("role") == "assistant" else "user"
                     text = str(m.get("content", ""))
-                    if turns and turns[-1]["role"] == role:
-                        turns[-1]["content"] += "\n\n" + text
+                    images = m.get("images") or []
+                    if images:
+                        blocks: list[dict[str, Any]] = []
+                        if text:
+                            blocks.append({"type": "text", "text": text})
+                        for img in images:
+                            blocks.append({"type": "image", "source": {"type": "base64", "media_type": img["mime"], "data": img["data"]}})
+                        content: Any = blocks
                     else:
-                        turns.append({"role": role, "content": text})
+                        content = text
+                    if turns and turns[-1]["role"] == role:
+                        prev = turns[-1]["content"]
+                        if isinstance(prev, str) and isinstance(content, str):
+                            turns[-1]["content"] = prev + "\n\n" + content
+                        else:
+                            prev_blocks = prev if isinstance(prev, list) else ([{"type": "text", "text": prev}] if prev else [])
+                            cur_blocks = content if isinstance(content, list) else ([{"type": "text", "text": content}] if content else [])
+                            turns[-1]["content"] = prev_blocks + cur_blocks
+                    else:
+                        turns.append({"role": role, "content": content})
                 if not turns or turns[0]["role"] != "user":
                     turns.insert(0, {"role": "user", "content": "(continue)"})
                 body: dict[str, Any] = {"model": model, "max_tokens": max_tokens, "messages": turns}
@@ -503,10 +547,15 @@ class ProviderService:
                         continue
                     role = "model" if m.get("role") == "assistant" else "user"
                     text = str(m.get("content", ""))
+                    new_parts: list[dict[str, Any]] = []
+                    if text or not m.get("images"):
+                        new_parts.append({"text": text})
+                    for img in m.get("images") or []:
+                        new_parts.append({"inline_data": {"mime_type": img["mime"], "data": img["data"]}})
                     if contents and contents[-1]["role"] == role:
-                        contents[-1]["parts"].append({"text": text})
+                        contents[-1]["parts"].extend(new_parts)
                     else:
-                        contents.append({"role": role, "parts": [{"text": text}]})
+                        contents.append({"role": role, "parts": new_parts})
                 if not contents or contents[0]["role"] != "user":
                     contents.insert(0, {"role": "user", "parts": [{"text": "(continue)"}]})
                 generation: dict[str, Any] = {"maxOutputTokens": max_tokens}
@@ -525,7 +574,20 @@ class ProviderService:
             # OpenAI-compatible (OpenAI, freellmapi, OpenRouter, Groq, Ollama, ...)
             url = base + "/chat/completions"
             headers = {"Authorization": f"Bearer {key['value']}"} if key["value"] else {}
-            body = {"model": model, "messages": [{k: m.get(k) for k in ("role", "content") if k in m} for m in messages]}
+            wire_messages: list[dict[str, Any]] = []
+            for m in messages:
+                images = m.get("images") or []
+                if images:
+                    parts: list[dict[str, Any]] = []
+                    text = str(m.get("content", ""))
+                    if text:
+                        parts.append({"type": "text", "text": text})
+                    for img in images:
+                        parts.append({"type": "image_url", "image_url": {"url": f"data:{img['mime']};base64,{img['data']}"}})
+                    wire_messages.append({"role": m.get("role", "user"), "content": parts})
+                else:
+                    wire_messages.append({k: m.get(k) for k in ("role", "content") if k in m})
+            body = {"model": model, "messages": wire_messages}
             field_name = str((p.get("extra") or {}).get("max_tokens_field", "max_tokens"))
             if field_name.lower() != "none":
                 body[field_name] = max_tokens

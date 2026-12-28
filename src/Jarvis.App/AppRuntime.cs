@@ -109,6 +109,19 @@ public sealed class AppRuntime : IAsyncDisposable
         return OperatingSystem.IsWindows() ? "python" : "python3";
     }
 
+    /// <summary>A8: global stop. Halts browser, desktop, terminal and pending actions at once.</summary>
+    public async Task<bool> StopAllAsync(CancellationToken ct = default)
+    {
+        try { await Bridge.CallAsync("automation.stop", null, TimeSpan.FromSeconds(10), ct).ConfigureAwait(false); return true; }
+        catch { return false; }
+    }
+
+    public async Task<bool> ResumeAllAsync(CancellationToken ct = default)
+    {
+        try { await Bridge.CallAsync("automation.resume", null, TimeSpan.FromSeconds(10), ct).ConfigureAwait(false); return true; }
+        catch { return false; }
+    }
+
     public async ValueTask DisposeAsync()
     {
         try { await Agents.DisposeAsync().ConfigureAwait(false); } catch { }

@@ -1,4 +1,4 @@
-"""Action execution and independent verification for desktop and browser control."""
+"""Action execution and independent verification for desktop, browser and local tools."""
 from __future__ import annotations
 
 import os
@@ -9,7 +9,7 @@ from typing import Any
 
 from .browser import BrowserError, HumanBrowser
 from .desktop_win import DesktopError, WindowsDesktopDriver
-from .geometry import GeometryError
+from .geometry import GeometryError, pixel_to_grid
 from .pacing import PacingTable
 from .safety import InputPaused
 
@@ -20,11 +20,17 @@ BROWSER_OPS = [
     "check", "type", "select", "upload", "canvas_click", "scroll", "press", "read", "diagnose", "verify", "parallel",
     "extract_table", "extract_list", "extract_paginated", "watch_add", "watch_list", "watch_remove",
     "network", "locate", "target_plan", "list_tabs", "close_tab", "tab_group", "history", "bookmarks",
-    "zoom", "downloads", "claim_tab", "release_tab",
+    "zoom", "downloads", "claim_tab", "release_tab", "screenshot",
 ]
-DESKTOP_OPS = ["click", "double_click", "right_click", "move", "scroll", "press", "type", "focus", "screenshot", "observe"]
+DESKTOP_OPS = [
+    "click", "double_click", "right_click", "move", "scroll", "press", "type", "focus", "screenshot", "observe",
+    "list_windows", "launch", "uia_tree", "uia_invoke", "uia_type", "dialogs", "dialog_answer",
+]
+TERMINAL_OPS = ["start", "run", "read", "list", "stop"]
+FILE_OPS = ["read", "write", "edit", "copy", "move", "rename", "delete", "list", "search"]
+OFFICE_APPS = ["word", "excel", "powerpoint", "outlook", "access"]
 
-# Feature switch for each newer browser operation. Older operations have no entry (always on).
+# Feature switch for each newer operation. Older operations have no entry (always on).
 OP_FEATURES = {
     "open_window": "B2", "tab_group": "B2", "history": "B2", "bookmarks": "B2", "zoom": "B2", "downloads": "B2",
     "hover": "B3", "drag": "B3", "check": "B3", "upload": "B3", "canvas_click": "B3",
@@ -32,6 +38,15 @@ OP_FEATURES = {
     "watch_add": "B5", "watch_list": "B5", "watch_remove": "B5",
     "network": "B6", "locate": "B6", "target_plan": "B6",
     "claim_tab": "B1", "release_tab": "B1",
+    "screenshot": "A2",
+}
+DESKTOP_OP_FEATURES = {
+    "list_windows": "A3", "launch": "A3", "uia_tree": "A2", "uia_invoke": "A2", "uia_type": "A1",
+    "dialogs": "A2", "dialog_answer": "A2",
+}
+FILE_OP_FEATURES = {
+    "read": "A5", "write": "A5", "edit": "A5", "copy": "A5", "move": "A5", "rename": "A5", "delete": "A5",
+    "list": "A6", "search": "A6",
 }
 
 
@@ -43,15 +58,21 @@ class ActionError(RuntimeError):
 
 
 class AutomationService:
-    def __init__(self, home: Path | str, emit: Any = None, features: Any = None, api_lookup: Any = None, skill_lookup: Any = None):
+    def __init__(self, home: Path | str, emit: Any = None, features: Any = None, api_lookup: Any = None,
+                 skill_lookup: Any = None, vision_lookup: Any = None):
         self.home = Path(home)
         self.emit = emit or (lambda _n, _d: None)
         self._lock = threading.Lock()
         self._desktop: WindowsDesktopDriver | None = None
         self._browsers: dict[str, HumanBrowser] = {}
         self._pacing: PacingTable | None = None
+        self._terminals: Any = None
+        self._office: Any = None
+        self._uia: Any = None
+        self._stop_flag = threading.Event()
         self.api_lookup = api_lookup
         self.skill_lookup = skill_lookup
+        self.vision_lookup = vision_lookup
         if features is not None:
             self._feature = features
         else:
@@ -62,6 +83,50 @@ class AutomationService:
 
     def enabled(self, feature_id: str) -> bool:
         return bool(self._feature(feature_id))
+
+    def _require_feature(self, feature_id: str) -> None:
+        if feature_id and not self.enabled(feature_id):
+            raise ActionError("feature_disabled", f"The {feature_id} feature switch is off.")
+
+    # ---------- A8 global stop ----------
+    def stop(self) -> dict[str, Any]:
+        self._stop_flag.set()
+        with self._lock:
+            desktop = self._desktop
+            terminals = self._terminals
+        if desktop is not None:
+            try:
+                desktop.release_input()
+            except Exception:
+                pass
+        if terminals is not None:
+            try:
+                terminals.stop_all()
+            except Exception:
+                pass
+        self.emit("automation.stopped", {"stopped": True})
+        return self.stop_status()
+
+    def resume(self) -> dict[str, Any]:
+        self._stop_flag.clear()
+        self.emit("automation.resumed", {"stopped": False})
+        return self.stop_status()
+
+    def stop_status(self) -> dict[str, Any]:
+        with self._lock:
+            browsers = len(self._browsers)
+            terminals = self._terminals
+        sessions = 0
+        if terminals is not None:
+            try:
+                sessions = len(terminals.list().get("sessions") or [])
+            except Exception:
+                sessions = 0
+        return {"ok": True, "stopped": self._stop_flag.is_set(), "browser_profiles": browsers, "terminal_sessions": sessions}
+
+    def _check_stop(self) -> None:
+        if self._stop_flag.is_set():
+            raise ActionError("stopped", "JARVIS was stopped by the user. Resume before starting new actions.")
 
     def desktop(self) -> WindowsDesktopDriver:
         with self._lock:
@@ -83,16 +148,72 @@ class AutomationService:
                 self._browsers[profile] = HumanBrowser(
                     self.home / "browser-profiles" / profile, headless=headless,
                     features=self._feature, emit=self.emit, pacing=self._pacing,
+                    should_stop=self._stop_flag.is_set,
                 )
             return self._browsers[profile]
+
+    def terminals(self) -> Any:
+        with self._lock:
+            if self._terminals is None:
+                from ..terminal import TerminalManager
+
+                self._terminals = TerminalManager(should_stop=self._stop_flag.is_set, emit=self.emit)
+            return self._terminals
+
+    def office(self) -> Any:
+        with self._lock:
+            if self._office is None:
+                from ..office import OfficeRunner
+
+                self._office = OfficeRunner()
+            return self._office
+
+    def uia(self) -> Any:
+        with self._lock:
+            if self._uia is None:
+                from .uia import UiaClient
+
+                self._uia = UiaClient()
+            return self._uia
+
+    def screen_png(self) -> bytes:
+        """A2: capture the worker screen as PNG bytes for vision input."""
+        from .images import ImageError, bmp_to_png
+
+        try:
+            d = self.desktop()
+        except DesktopError as exc:
+            raise ActionError(exc.code, exc.message) from exc
+        shot = d.screenshot()
+        path = Path(str(shot.get("path") or ""))
+        try:
+            raw = path.read_bytes()
+        except OSError as exc:
+            raise ActionError("capture_failed", "The screen image could not be read.") from exc
+        finally:
+            try:
+                path.unlink()
+            except OSError:
+                pass
+        try:
+            return bmp_to_png(raw)
+        except ImageError as exc:
+            raise ActionError("capture_failed", str(exc)) from exc
 
     def execute(self, method: str, args: dict[str, Any] | None = None) -> dict[str, Any]:
         args = args or {}
         try:
+            self._check_stop()
             if method.startswith("browser."):
                 return self._browser_action(method, args)
             if method.startswith("desktop."):
                 return self._desktop_action(method, args)
+            if method.startswith("terminal."):
+                return self._terminal_action(method, args)
+            if method.startswith("file."):
+                return self._file_action(method, args)
+            if method.startswith("office."):
+                return self._office_action(method, args)
             raise ActionError("unknown_action", f"Unknown action method: {method}")
         except ActionError:
             raise
@@ -141,11 +262,55 @@ class AutomationService:
                         checks.append({"name": "screenshot", "ok": False, "detail": type(exc).__name__})
                         verified = False
                 return {"verified": verified, "state": self._state(verified), "method": "desktop.observe", "checks": checks, "evidence": evidence}
+            if method in ("file", "terminal", "office") or method.startswith(("file.", "terminal.", "office.")):
+                return self._verify_local(method, args)
             raise ActionError("unknown_action", f"Cannot verify method: {method}")
         except ActionError:
             raise
-        except (BrowserError, DesktopError, InputPaused, GeometryError) as exc:
-            raise ActionError(getattr(exc, "code", "verify_failed"), getattr(exc, "message", str(exc))) from exc
+        except BrowserError as exc:
+            raise ActionError(exc.code, exc.message) from exc
+        except DesktopError as exc:
+            raise ActionError(exc.code, exc.message) from exc
+        except InputPaused as exc:
+            raise ActionError("input_paused", str(exc)) from exc
+        except GeometryError as exc:
+            raise ActionError("bad_geometry", str(exc)) from exc
+
+    def _verify_local(self, method: str, args: dict[str, Any]) -> dict[str, Any]:
+        action_method = str(args.get("method") or method)
+        if "." not in action_method:
+            action_method = f"{action_method}.{args.get('action') or ''}"
+        prefix, _, op = action_method.partition(".")
+        call_args = args.get("call_args") if isinstance(args.get("call_args"), dict) else {}
+        evidence = args.get("evidence") if isinstance(args.get("evidence"), dict) else {}
+        if prefix == "file":
+            self._require_feature(FILE_OP_FEATURES.get(op, "A5"))
+            from ..files import FileActionError, verify_action
+
+            try:
+                result = verify_action(f"file.{op}", call_args, evidence)
+            except FileActionError as exc:
+                raise ActionError(exc.code, exc.message) from exc
+            return {**result, "state": self._state(bool(result.get("verified")))}
+        if prefix == "terminal":
+            self._require_feature("A4")
+            from ..terminal import TerminalError
+
+            try:
+                result = self.terminals().verify(evidence, args.get("expect") or {})
+            except TerminalError as exc:
+                raise ActionError(exc.code, exc.message) from exc
+            return {**result, "state": self._state(bool(result.get("verified")))}
+        if prefix == "office":
+            self._require_feature("A7")
+            from ..office import OfficeError
+
+            try:
+                result = self.office().verify(op, evidence.get("action") or call_args.get("action"), call_args, evidence)
+            except OfficeError as exc:
+                raise ActionError(exc.code, exc.message) from exc
+            return {**result, "state": self._state(bool(result.get("verified")))}
+        raise ActionError("unknown_action", f"Cannot verify method: {action_method}")
 
     def submit_two_factor(self, args: dict[str, Any]) -> dict[str, Any]:
         """H5: enter a one-time code the user gave. The code is never stored or returned."""
@@ -162,6 +327,13 @@ class AutomationService:
             except Exception:
                 pass
         self._browsers.clear()
+        with self._lock:
+            terminals = self._terminals
+        if terminals is not None:
+            try:
+                terminals.stop_all()
+            except Exception:
+                pass
 
     # ---------- browser dispatch ----------
     def _browser_action(self, method: str, args: dict[str, Any]) -> dict[str, Any]:
@@ -175,6 +347,8 @@ class AutomationService:
             raise ActionError("feature_disabled", f"The {feature} feature switch is off.")
         if op == "target_plan":
             return self._target_plan(browser, original)
+        if op == "screenshot":
+            return browser.execute({"op": "screenshot", "args": {k: v for k, v in original.items() if k not in ("profile", "headless")}})
         if op in ("extract_table", "extract_list", "extract_paginated"):
             call = {k: v for k, v in original.items() if k not in ("profile", "headless", "format", "output", "filename")}
             result = browser.execute({"op": op, "args": call})
@@ -253,6 +427,14 @@ class AutomationService:
         out["exported_rows"] = len(rows)
         return out
 
+    def _vision_available(self) -> bool:
+        if not callable(self.vision_lookup):
+            return False
+        try:
+            return bool(self.vision_lookup())
+        except Exception:
+            return False
+
     def _target_plan(self, browser: HumanBrowser, args: dict[str, Any]) -> dict[str, Any]:
         from .targeting import build_plan
 
@@ -290,15 +472,159 @@ class AutomationService:
         plan = build_plan(
             host=host, name=name, challenge=probe.get("challenge"), dom=probe.get("dom"),
             network=probe.get("network"), api=api, api_reason=api_reason, skill=skill,
-            fallback_point=args.get("fallback_point"), vision=False,
+            fallback_point=args.get("fallback_point"),
+            vision=bool(self.enabled("A2")) and self._vision_available(),
         )
         return {"ok": True, "method": "browser.target_plan", "tab_id": tab_id, "url": probe.get("url"), "title": probe.get("title"), **plan}
 
+    # ---------- local tools (A4-A7) ----------
+    def _terminal_action(self, method: str, args: dict[str, Any]) -> dict[str, Any]:
+        op = method.split(".", 1)[1]
+        if op not in TERMINAL_OPS:
+            raise ActionError("unknown_action", f"Unknown terminal action: {method}")
+        self._require_feature("A4")
+        from ..terminal import TerminalError
+
+        manager = self.terminals()
+        try:
+            if op == "start":
+                return manager.start(args.get("session"), args.get("cwd"), args.get("shell"))
+            if op == "run":
+                return manager.run(args.get("session"), args.get("command"), args.get("timeout_s", 30))
+            if op == "read":
+                return manager.read(args.get("session"))
+            if op == "list":
+                return manager.list()
+            return manager.stop(args.get("session"))
+        except TerminalError as exc:
+            raise ActionError(exc.code, exc.message) from exc
+
+    def _file_action(self, method: str, args: dict[str, Any]) -> dict[str, Any]:
+        op = method.split(".", 1)[1]
+        if op not in FILE_OPS:
+            raise ActionError("unknown_action", f"Unknown file action: {method}")
+        self._require_feature(FILE_OP_FEATURES.get(op, "A5"))
+        from .. import files
+        from ..files import FileActionError
+
+        try:
+            if op == "read":
+                return files.read_file(args.get("path"), args.get("start_line"), args.get("end_line"))
+            if op == "write":
+                return files.write_file(args.get("path"), args.get("content", ""), append=bool(args.get("append", False)), make_dirs=bool(args.get("make_dirs", False)))
+            if op == "edit":
+                return files.edit_lines(args.get("path"), args.get("start_line"), args.get("end_line"), args.get("content", ""))
+            if op == "copy":
+                return files.copy_path(args.get("source"), args.get("dest"), overwrite=bool(args.get("overwrite", False)))
+            if op == "move":
+                return files.move_path(args.get("source"), args.get("dest"), overwrite=bool(args.get("overwrite", False)))
+            if op == "rename":
+                return files.rename_path(args.get("path"), args.get("name"))
+            if op == "delete":
+                return files.delete_path(args.get("path"), recycle=bool(args.get("recycle", True)))
+            if op == "list":
+                return files.list_dir(args.get("path"), args.get("pattern"))
+            return files.search_files(args.get("root"), args.get("name"), args.get("text"), args.get("max_results", 50))
+        except FileActionError as exc:
+            raise ActionError(exc.code, exc.message) from exc
+
+    def _office_action(self, method: str, args: dict[str, Any]) -> dict[str, Any]:
+        app = method.split(".", 1)[1]
+        if app not in OFFICE_APPS:
+            raise ActionError("unknown_action", f"Unknown office action: {method}. Use one of: {', '.join(OFFICE_APPS)}.")
+        self._require_feature("A7")
+        from ..office import OfficeError
+
+        try:
+            return self.office().run(app, args.get("action"), args)
+        except OfficeError as exc:
+            raise ActionError(exc.code, exc.message) from exc
+
     # ---------- desktop dispatch ----------
+    def _target_hwnd(self, args: dict[str, Any], d: WindowsDesktopDriver) -> int:
+        if args.get("hwnd") not in (None, ""):
+            try:
+                return int(args["hwnd"])
+            except (TypeError, ValueError) as exc:
+                raise DesktopError("bad_request", "hwnd must be an integer.") from exc
+        needle = str(args.get("window_title_contains") or args.get("dialog_title_contains") or "").strip().lower()
+        if needle:
+            for window in d.list_windows(include_untitled=True):
+                if needle in str(window.get("title") or "").lower():
+                    return int(window["hwnd"])
+            raise DesktopError("window_not_found", f"No visible window title contains '{needle}'.")
+        hwnd = int(d.foreground().get("hwnd") or 0)
+        if not hwnd:
+            raise DesktopError("no_window", "There is no foreground window.")
+        return hwnd
+
+    def _invoke_control(self, d: WindowsDesktopDriver, hwnd: int, name: str, role: str | None, index: int) -> tuple[str, dict[str, Any]]:
+        from .uia import UiaError
+
+        client = self.uia()
+        try:
+            result = client.invoke(hwnd, name, role, index)
+        except UiaError as exc:
+            raise DesktopError(exc.code, exc.message) from exc
+        done = result.get("done") or "none"
+        info = result.get("info") or {}
+        if done != "none":
+            return done, info
+        bounds = info.get("bounds")
+        if not isinstance(bounds, dict) or not bounds.get("width") or not bounds.get("height"):
+            raise DesktopError("cannot_invoke", "The control has no invoke action and no clickable bounds.")
+        cx = float(bounds["x"]) + float(bounds["width"]) / 2.0
+        cy = float(bounds["y"]) + float(bounds["height"]) / 2.0
+        gx, gy = pixel_to_grid(d.bounds(), cx, cy)
+        d.click_grid(gx, gy)
+        return "click", info
+
+    def _desktop_uia_type(self, d: WindowsDesktopDriver, args: dict[str, Any]) -> dict[str, Any]:
+        from .uia import UiaError
+
+        name = str(args.get("name") or "").strip()
+        text = args.get("text")
+        if not name:
+            raise DesktopError("bad_request", "uia_type needs a target field name.")
+        if not isinstance(text, str):
+            raise DesktopError("bad_request", "text must be a string.")
+        role = args.get("role")
+        try:
+            index = int(args.get("index", 0))
+        except (TypeError, ValueError) as exc:
+            raise DesktopError("bad_request", "index must be an integer.") from exc
+        hwnd = self._target_hwnd(args, d)
+        client = self.uia()
+        try:
+            info = client.focus(hwnd, name, role, index)
+        except UiaError as exc:
+            raise DesktopError(exc.code, exc.message) from exc
+        total = len(text)
+        d.type_text(
+            text, expected_hwnd=hwnd, rhythm=bool(args.get("rhythm", True)),
+            should_stop=self._stop_flag.is_set,
+            progress=lambda typed, all_chars: self.emit("automation.progress", {"method": "desktop.uia_type", "target": name, "typed": typed, "total": all_chars}),
+        )
+        try:
+            after = client.read_value(hwnd, name, role, index)
+        except UiaError as exc:
+            raise DesktopError("cannot_read_back", f"Typing ran, but the field value could not be read back: {exc.message}") from exc
+        value = after.get("value")
+        if value is None:
+            raise DesktopError("cannot_read_back", "Typing ran, but this field does not report its value, so it cannot be confirmed.")
+        actual = str(value).replace("\r\n", "\n")
+        expected = text.replace("\r\n", "\n")
+        if actual != expected and actual.rstrip("\n") != expected:
+            raise DesktopError("typed_value_mismatch", "The text read back from the field does not match what was typed.")
+        return {"ok": True, "method": "desktop.uia_type", "target": name, "role": info.get("role"), "typed": total, "verified": True, "hwnd": hwnd}
+
     def _desktop_action(self, method: str, args: dict[str, Any]) -> dict[str, Any]:
         op = method.split(".", 1)[1]
         if op not in DESKTOP_OPS:
             raise ActionError("unknown_action", f"Unknown desktop action: {method}")
+        feature = DESKTOP_OP_FEATURES.get(op)
+        if feature and not self._feature(feature):
+            raise ActionError("feature_disabled", f"The {feature} feature switch is off.")
         d = self.desktop()
         if op in ("click", "double_click", "right_click"):
             x, y = float(args.get("x", 500)), float(args.get("y", 500))
@@ -314,7 +640,14 @@ class AutomationService:
             res = d.press(str(args.get("keys") or ""))
             return {"ok": True, "method": "desktop.press", "target": res["keys"], **res}
         if op == "type":
-            res = d.type_text(str(args.get("text") or ""), expected_hwnd=args.get("expected_hwnd"), rhythm=bool(args.get("rhythm", True)))
+            if args.get("name") not in (None, ""):
+                self._require_feature("A1")
+                return self._desktop_uia_type(d, args)
+            res = d.type_text(
+                str(args.get("text") or ""), expected_hwnd=args.get("expected_hwnd"), rhythm=bool(args.get("rhythm", True)),
+                should_stop=self._stop_flag.is_set,
+                progress=lambda typed, total: self.emit("automation.progress", {"method": "desktop.type", "typed": typed, "total": total}),
+            )
             return {"ok": True, "method": "desktop.type", "target": "foreground window", **res}
         if op == "focus":
             res = d.focus(str(args.get("title_contains") or ""))
@@ -332,8 +665,78 @@ class AutomationService:
                 except Exception as exc:
                     out["screenshot_error"] = type(exc).__name__
             return out
+        if op == "list_windows":
+            from .windows import filter_windows, window_summary
+
+            windows = filter_windows(d.list_windows(include_untitled=bool(args.get("include_untitled"))), args.get("title_contains"))
+            return {"ok": True, "method": "desktop.list_windows", "windows": windows, "count": len(windows), "summary": "\n".join(window_summary(w) for w in windows)}
+        if op == "launch":
+            from .windows import WindowError, validate_launch
+
+            try:
+                spec = validate_launch(args.get("path") or args.get("app"), args.get("args"), args.get("cwd"))
+            except WindowError as exc:
+                raise DesktopError(exc.code, exc.message) from exc
+            res = d.launch(spec["argv"], spec["cwd"])
+            return {"ok": True, "method": "desktop.launch", "path": spec["path"], "args": spec["argv"][1:], "target": spec["path"], **res}
+        if op == "uia_tree":
+            from .uia import UiaError
+
+            hwnd = self._target_hwnd(args, d)
+            try:
+                res = self.uia().tree(hwnd, args.get("max_nodes") or 200, args.get("max_depth") or 6, args.get("name_contains"))
+            except UiaError as exc:
+                raise DesktopError(exc.code, exc.message) from exc
+            return {**res, "hwnd": hwnd}
+        if op == "uia_invoke":
+            name = str(args.get("name") or "").strip()
+            if not name:
+                raise DesktopError("bad_request", "uia_invoke needs args.name.")
+            try:
+                index = int(args.get("index", 0))
+            except (TypeError, ValueError) as exc:
+                raise DesktopError("bad_request", "index must be an integer.") from exc
+            hwnd = self._target_hwnd(args, d)
+            action, info = self._invoke_control(d, hwnd, name, args.get("role"), index)
+            return {"ok": True, "method": "desktop.uia_invoke", "target": name, "action": action, "hwnd": hwnd, "control": {"role": info.get("role"), "name": info.get("name")}}
+        if op == "uia_type":
+            return self._desktop_uia_type(d, args)
+        if op == "dialogs":
+            from .uia import UiaError, filter_nodes
+
+            dialogs = []
+            for window in d.list_windows(include_untitled=True):
+                if str(window.get("class_name") or "") != "#32770":
+                    continue
+                entry: dict[str, Any] = {"hwnd": window["hwnd"], "title": window.get("title") or "", "pid": window.get("pid"), "controls": []}
+                if len(dialogs) < 3:
+                    try:
+                        tree = self.uia().tree(int(window["hwnd"]), 80, 5)
+                        nodes = filter_nodes([n for n in tree.get("nodes") or [] if str(n.get("role") or "") in ("Text", "Button", "Edit", "CheckBox", "RadioButton", "ComboBox", "Window")])
+                        entry["controls"] = [f"{n.get('role')}: {n.get('name')}" for n in nodes[:40] if n.get("name")]
+                    except UiaError as exc:
+                        entry["controls_error"] = exc.message
+                dialogs.append(entry)
+                if len(dialogs) >= 10:
+                    break
+            return {"ok": True, "method": "desktop.dialogs", "dialogs": dialogs, "count": len(dialogs)}
+        if op == "dialog_answer":
+            button = str(args.get("button") or "").strip()
+            if not button:
+                raise DesktopError("bad_request", "dialog_answer needs args.button.")
+            hwnd = self._target_hwnd(args, d)
+            action, info = self._invoke_control(d, hwnd, button, args.get("role") or "Button", 0)
+            return {"ok": True, "method": "desktop.dialog_answer", "target": button, "action": action, "hwnd": hwnd, "control": {"role": info.get("role"), "name": info.get("name")}}
         raise ActionError("unknown_action", f"Unknown desktop action: {method}")
 
 
 def platform_summary() -> dict[str, Any]:
-    return {"os": os.name, "desktop_driver": "built" if os.name == "nt" else "available only on Windows", "browser_driver": "needs Playwright + Chromium at runtime"}
+    return {
+        "os": os.name,
+        "desktop_driver": "built" if os.name == "nt" else "available only on Windows",
+        "browser_driver": "needs Playwright + Chromium at runtime",
+        "uia": "built" if os.name == "nt" else "available only on Windows",
+        "terminal": "built",
+        "files": "built",
+        "office": "available only on Windows with Microsoft Office",
+    }

@@ -77,7 +77,7 @@ public static class RiskClassifier
         if (m.StartsWith("browser.", StringComparison.Ordinal) || m.StartsWith("desktop.", StringComparison.Ordinal))
         {
             string op = m.Split('.').Last();
-            if (op is "read" or "diagnose" or "verify" or "list_tabs" or "observe" or "screenshot" or "open_tab" or "navigate")
+            if (op is "read" or "diagnose" or "verify" or "list_tabs" or "observe" or "screenshot" or "open_tab" or "navigate" or "list_windows" or "uia_tree" or "dialogs")
                 return ("read", "reads or opens a page or screen");
             if (op == "parallel")
             {
@@ -99,6 +99,36 @@ public static class RiskClassifier
             string sensitive = SensitiveWord(label);
             if (sensitive.Length > 0) return (sensitive, $"target text '{label.Trim()}' names a sensitive action");
             return ("write", "changes screen or page state");
+        }
+
+        if (m == "ai.vision") return ("read", "reads an image with a vision model");
+
+        if (m.StartsWith("terminal.", StringComparison.Ordinal))
+        {
+            string op = m.Split('.').Last();
+            if (op is "list" or "read") return ("read", "reads terminal session state");
+            return ("confirm", "terminal commands can change the system and always need approval");
+        }
+
+        if (m.StartsWith("file.", StringComparison.Ordinal))
+        {
+            string op = m.Split('.').Last();
+            if (op is "read" or "list" or "search") return ("read", "reads files");
+            if (op == "delete")
+            {
+                bool permanent = !Truthy(args, "recycle") && args.ContainsKey("recycle");
+                return ("delete", permanent ? "deletes a file permanently" : "sends a file to the Recycle Bin");
+            }
+            return ("write", "creates or changes files");
+        }
+
+        if (m.StartsWith("office.", StringComparison.Ordinal))
+        {
+            string app = m.Split('.').Last();
+            string action = Arg(args, "action").Trim().ToLowerInvariant();
+            if (action is "read" or "list_unread" or "tables" or "query") return ("read", "reads Office data");
+            if (app == "outlook" && action == "draft") return ("write", "saves an email draft; nothing is sent");
+            return ("write", "creates or changes an Office file");
         }
 
         return ("", "no classifier rule");

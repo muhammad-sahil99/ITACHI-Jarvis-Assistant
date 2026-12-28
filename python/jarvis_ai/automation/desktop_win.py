@@ -11,6 +11,7 @@ import ctypes
 import ctypes.wintypes as wt
 import os
 import struct
+import subprocess
 import time
 import uuid
 from pathlib import Path
@@ -112,6 +113,9 @@ def _bind():
     user32.GetClassNameW.argtypes = [wt.HWND, wt.LPWSTR, ctypes.c_int]
     user32.GetWindowRect.argtypes = [wt.HWND, ctypes.POINTER(RECT)]
     user32.IsWindowVisible.argtypes = [wt.HWND]
+    user32.IsIconic.argtypes = [wt.HWND]
+    user32.GetWindowThreadProcessId.argtypes = [wt.HWND, ctypes.POINTER(wt.DWORD)]
+    user32.EnumWindows.argtypes = [ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM), wt.LPARAM]
     user32.ShowWindow.argtypes = [wt.HWND, ctypes.c_int]
     user32.SetForegroundWindow.argtypes = [wt.HWND]
     user32.GetDC.argtypes = [wt.HWND]
@@ -280,14 +284,18 @@ class WindowsDesktopDriver:
                     pass
         return {"keys": "+".join(chord), **self.foreground()}
 
-    def type_text(self, text: str, expected_hwnd: int | None = None, *, rhythm: bool = True) -> dict[str, Any]:
+    def type_text(self, text: str, expected_hwnd: int | None = None, *, rhythm: bool = True, should_stop: Any = None, progress: Any = None) -> dict[str, Any]:
         if not isinstance(text, str) or len(text) > 10_000 or "\x00" in text:
             raise DesktopError("bad_text", "Text is too long or contains a null character.")
         hwnd = self.user32.GetForegroundWindow()
         if expected_hwnd is not None and hwnd != expected_hwnd:
             raise InputPaused("The foreground window changed before typing.")
         plan = typing_plan(text, timing=self.timing) if rhythm else [(c, 0.0) for c, _ in typing_plan(text, timing=self.timing)]
+        typed = 0
+        last_progress = time.monotonic()
         for chunk, delay in plan:
+            if callable(should_stop) and should_stop():
+                raise DesktopError("stopped", "JARVIS was stopped by the user.")
             if self.user32.GetForegroundWindow() != hwnd:
                 raise InputPaused("The foreground window changed while typing.")
             if rhythm and delay:
@@ -295,12 +303,21 @@ class WindowsDesktopDriver:
             if chunk == "\n":
                 self._key(VK["enter"], up=False)
                 self._key(VK["enter"], up=True)
+                typed += 1
                 continue
             units = chunk.encode("utf-16-le")
             for i in range(0, len(units), 2):
                 unit = int.from_bytes(units[i:i + 2], "little")
                 self._unicode_unit(unit, False)
                 self._unicode_unit(unit, True)
+            typed += len(chunk)
+            now = time.monotonic()
+            if callable(progress) and (now - last_progress >= 0.2 or typed >= len(text)):
+                last_progress = now
+                try:
+                    progress(typed, len(text))
+                except Exception:
+                    pass
         return {"typed": len(text), **self.foreground()}
 
     def foreground(self) -> dict[str, Any]:
@@ -333,6 +350,53 @@ class WindowsDesktopDriver:
         if int(self.user32.GetForegroundWindow() or 0) != hwnd:
             raise DesktopError("focus_failed", "Windows did not bring the window to the front.")
         return {"hwnd": hwnd, "title": _window_title(self.user32, hwnd)}
+
+    def release_input(self) -> None:
+        self._unpin()
+
+    def list_windows(self, include_untitled: bool = False) -> list[dict[str, Any]]:
+        """A3: visible top-level windows with title, class, process and screen rectangle."""
+        found: list[dict[str, Any]] = []
+        enum_proc = ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+
+        def callback(hwnd, _lparam):
+            try:
+                if not self.user32.IsWindowVisible(hwnd):
+                    return True
+                title = _window_title(self.user32, hwnd)
+                if not title and not include_untitled:
+                    return True
+                rect = RECT()
+                self.user32.GetWindowRect(hwnd, ctypes.byref(rect))
+                width = max(0, int(rect.right) - int(rect.left))
+                height = max(0, int(rect.bottom) - int(rect.top))
+                if width <= 0 or height <= 0:
+                    return True
+                pid = wt.DWORD(0)
+                self.user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                found.append({
+                    "hwnd": int(hwnd), "title": title, "class_name": _window_class(self.user32, hwnd),
+                    "pid": int(pid.value), "minimized": bool(self.user32.IsIconic(hwnd)),
+                    "rect": {"x": int(rect.left), "y": int(rect.top), "width": width, "height": height},
+                })
+            except Exception:
+                pass
+            return len(found) < 400
+
+        self.user32.EnumWindows(enum_proc(callback), 0)
+        return found
+
+    def launch(self, argv: list[str], cwd: str | None = None) -> dict[str, Any]:
+        """A3: start an app in the user's session; returns its process id."""
+        if not argv:
+            raise DesktopError("bad_request", "An app path is required.")
+        try:
+            proc = subprocess.Popen(argv, cwd=cwd, close_fds=True)
+        except FileNotFoundError as exc:
+            raise DesktopError("not_found", "The app could not be found.") from exc
+        except OSError as exc:
+            raise DesktopError("launch_failed", f"The app could not start: {type(exc).__name__}") from exc
+        return {"pid": int(proc.pid), "app": argv[0]}
 
     def screenshot(self, path: Path | str | None = None, region: dict[str, int] | None = None) -> dict[str, Any]:
         b = self.bounds()

@@ -181,6 +181,13 @@ public sealed class TaskHarness
                 catch (BridgeException e) { executed = new ActionResult(false, e.Message, default, e.Code); }
                 catch (Exception e) { executed = new ActionResult(false, $"{variant.Label} failed: {e.Message}", default, "exception"); }
 
+                // A8: a global stop halts this method ladder at once; do not try another method.
+                if (!executed.Ok && string.Equals(executed.Code, "stopped", StringComparison.OrdinalIgnoreCase))
+                {
+                    attempts.Add(new ActionAttempt(variant.Method, fingerprint, true, false, executed.Detail, "stopped", VerificationState.Failed));
+                    return new ActionOutcome { Verified = false, VerifyState = VerificationState.Failed, Method = variant.Method, Detail = executed.Detail, Attempts = attempts, BlockCode = "stopped" };
+                }
+
                 if (h5 && !executed.Ok && IsTwoFactorCode(executed.Code))
                 {
                     string? code = await AskTwoFactorAsync(candidate, executed, agent, ct).ConfigureAwait(false);

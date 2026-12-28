@@ -266,7 +266,7 @@ class LiveBrowserTests(unittest.TestCase):
         self.assertEqual(steps[0], "dom")
         self.assertEqual(steps[-1], "ask")
         skipped = {s["step"]: s["reason"] for s in plan["skipped"]}
-        self.assertIn("not built yet", skipped["vision"])
+        self.assertIn("Vision is off", skipped["vision"])
 
         cid = self._open("/captcha")["tab_id"]
         saw = self._x("browser.open_tab", {"url": self.base + "/captcha", "worker": "A"})

@@ -34,7 +34,7 @@ public class LlmAgentBrainTests
     private static HashSet<string> Catalog(BridgeClient bridge, System.Text.Json.JsonElement tools)
     {
         var allowed = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var group in new[] { "browser", "desktop", "memory" })
+        foreach (var group in new[] { "browser", "desktop", "terminal", "file", "office", "ai", "memory" })
             foreach (var item in tools.GetProperty(group).EnumerateArray())
                 allowed.Add(item.GetString()!);
         foreach (var connector in tools.GetProperty("connectors").EnumerateObject())
@@ -58,7 +58,7 @@ public class LlmAgentBrainTests
 
         var messages = LlmAgentBrain.BuildMessages(ChefContext());
         string guide = messages[0].Content;
-        var named = Regex.Matches(guide, @"\b(?:browser|desktop|memory)\.[a-z_]+|\bconnector\.[a-z_]+\.[a-z_]+")
+        var named = Regex.Matches(guide, @"\b(?:browser|desktop|memory|terminal|file|office|ai)\.[a-z_]+|\bconnector\.[a-z_]+\.[a-z_]+")
             .Select(m => m.Value).Distinct().OrderBy(n => n).ToList();
 
         Assert.NotEmpty(named);
@@ -70,7 +70,11 @@ public class LlmAgentBrainTests
         Assert.DoesNotContain("browser.snapshot", named);
         Assert.DoesNotContain("browser.wait_for", named);
         Assert.DoesNotContain("browser.find", named);
-        Assert.DoesNotContain("desktop.list_windows", named);
+        Assert.Contains("desktop.list_windows", named);
+        Assert.Contains("terminal.run", named);
+        Assert.Contains("file.delete", named);
+        Assert.Contains("office.word", named);
+        Assert.Contains("ai.vision", named);
         Assert.DoesNotContain("desktop.focus_window", named);
         Assert.DoesNotContain("connector.whatsapp.search_chat", named);
         Assert.DoesNotContain("connector.whatsapp.start_call", named);
@@ -83,6 +87,8 @@ public class LlmAgentBrainTests
         var features = await bridge.CallAsync("features.get");
         Assert.Equal(1, features.GetProperty("version").GetInt32());
         Assert.True(features.GetProperty("features").GetProperty("B4").GetBoolean()); // B group built
+        Assert.True(features.GetProperty("features").GetProperty("A4").GetBoolean()); // A group built
+        Assert.True(features.GetProperty("features").GetProperty("A7").GetBoolean());
         Assert.False(features.GetProperty("features").GetProperty("E2").GetBoolean());
         Assert.True(features.GetProperty("features").GetProperty("C1").GetBoolean());
         var info = await bridge.CallAsync("system.info");
