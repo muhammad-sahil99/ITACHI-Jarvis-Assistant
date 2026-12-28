@@ -13,12 +13,15 @@ internal sealed class ChatView : UserControl
     private readonly RichTextBox _transcript = new();
     private readonly TextBox _input = new();
     private readonly GlowButton _send;
+    private readonly GlowButton _mic;
+    private readonly GlowButton _voiceToggle;
+    private readonly VoiceController _voice;
     private readonly Label _hint = Theme.MakeLabel("Ctrl+Enter sends  ·  risky actions (send, call, delete) always ask you first", Theme.Small, Theme.Dim);
     private bool _busy;
 
-    public ChatView(AppRuntime runtime, Action<string, string> log, Action<string> status)
+    public ChatView(AppRuntime runtime, Action<string, string> log, Action<string> status, VoiceController voice)
     {
-        _runtime = runtime; _log = log; _status = status;
+        _runtime = runtime; _log = log; _status = status; _voice = voice;
         Dock = DockStyle.Fill;
         BackColor = Theme.Bg;
         Margin = new Padding(0);
@@ -67,9 +70,10 @@ internal sealed class ChatView : UserControl
 
         // Composer.
         var composer = new CardPanel { Dock = DockStyle.Fill, Padding = new Padding(8), Margin = new Padding(0), BackColor = Theme.Panel };
-        var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2, RowCount = 2, BackColor = Theme.Panel, Margin = new Padding(0) };
+        var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 3, RowCount = 2, BackColor = Theme.Panel, Margin = new Padding(0) };
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 108));
+        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Absolute, 92));
         layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
         layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 18));
         _input.Dock = DockStyle.Fill;
@@ -83,14 +87,26 @@ internal sealed class ChatView : UserControl
         _input.KeyDown += async (_, e) => { if (e.Control && e.KeyCode == Keys.Enter) { e.SuppressKeyPress = true; await SendAsync(); } };
         _send = new GlowButton("SEND  ↵", ButtonKind.Primary, 96) { Dock = DockStyle.Fill, Margin = new Padding(0, 0, 0, 0) };
         _send.Click += async (_, _) => await SendAsync();
+        // F1: microphone (speech to text) and the voice reply toggle (voice-by-default).
+        var voiceColumn = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 2, BackColor = Theme.Panel, Margin = new Padding(4, 0, 0, 0), Padding = new Padding(0) };
+        voiceColumn.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        voiceColumn.RowStyles.Add(new RowStyle(SizeType.Percent, 50));
+        voiceColumn.RowStyles.Add(new RowStyle(SizeType.Percent, 50));
+        _mic = new GlowButton("MIC", ButtonKind.Secondary, 84) { Dock = DockStyle.Fill, Margin = new Padding(0, 0, 0, 2), Font = Theme.SmallBold };
+        _mic.Click += async (_, _) => await MicAsync();
+        _voiceToggle = new GlowButton("VOICE ON", ButtonKind.Secondary, 84) { Dock = DockStyle.Fill, Margin = new Padding(0, 2, 0, 0), Font = Theme.SmallBold };
+        _voiceToggle.Click += async (_, _) => await ToggleVoiceAsync();
+        voiceColumn.Controls.Add(_mic, 0, 0);
+        voiceColumn.Controls.Add(_voiceToggle, 0, 1);
         _hint.Dock = DockStyle.Fill;
         _hint.Font = Theme.Small;
         _hint.ForeColor = Theme.Dim;
         _hint.Margin = new Padding(4, 2, 0, 0);
         layout.Controls.Add(_input, 0, 0);
         layout.Controls.Add(_send, 1, 0);
+        layout.Controls.Add(voiceColumn, 2, 0);
         layout.Controls.Add(_hint, 0, 1);
-        layout.SetColumnSpan(_hint, 2);
+        layout.SetColumnSpan(_hint, 3);
         composer.Controls.Add(layout);
 
         root.Controls.Add(hero, 0, 0);
@@ -99,6 +115,97 @@ internal sealed class ChatView : UserControl
         Controls.Add(root);
 
         Append("SYSTEM", "JARVIS is online. Chef is ready. Add a model key in Models if you have not yet; nothing is sent anywhere until you ask.");
+        _voice.Changed += OnVoiceChanged;
+        Disposed += (_, _) => _voice.Changed -= OnVoiceChanged;
+        OnVoiceChanged();
+        _ = _voice.RefreshAsync();
+    }
+
+    // ---------- F1: microphone and voice replies ----------
+    private void OnVoiceChanged()
+    {
+        if (IsDisposed) return;
+        if (InvokeRequired) { try { BeginInvoke(new Action(OnVoiceChanged)); } catch { } return; }
+        bool on = _voice.Enabled;
+        _mic.Enabled = on && !_voice.IsBusy && !_busy;
+        _mic.Text = _voice.IsRecording ? "STOP" : "MIC";
+        _voiceToggle.Enabled = on && !_voice.IsBusy;
+        _voiceToggle.Text = !on ? "VOICE OFF" : _voice.AutoSpeak ? "VOICE ON" : "VOICE OFF";
+        string voiceLine = !on ? "Voice is off (switch F1)."
+            : _voice.Available ? $"Voice: {_voice.VoiceName} · mic: {_voice.SttModel}"
+            : "Voice needs an OpenAI key in Models. No robotic fallback is used.";
+        _hint.Text = "Ctrl+Enter sends  ·  risky actions always ask you first  ·  " + voiceLine;
+        _core.VoiceLevel = _voice.Level;
+        _core.EffectsOn = _runtime.Features.IsEnabled("F2");
+    }
+
+    private async Task MicAsync()
+    {
+        if (_busy || !_voice.Enabled) return;
+        if (_voice.IsRecording)
+        {
+            _mic.Enabled = false;
+            _status("Transcribing the recording…");
+            var (text, error) = await _voice.StopListeningAsync();
+            if (IsDisposed) return;
+            if (error is not null)
+            {
+                Append("SYSTEM", "Voice input failed: " + error);
+                _log("voice", "Voice input failed: " + error);
+                _status("Voice input failed.");
+            }
+            else if (!string.IsNullOrWhiteSpace(text))
+            {
+                _input.Text = string.IsNullOrWhiteSpace(_input.Text) ? text : _input.Text.TrimEnd() + " " + text;
+                _input.SelectionStart = _input.TextLength;
+                _input.Focus();
+                _log("voice", "Heard: " + Theme.Clip(text, 200));
+                _status("Voice text is in the box. Press SEND or Ctrl+Enter.");
+            }
+            OnVoiceChanged();
+            return;
+        }
+        string? startError = _voice.StartListening();
+        if (startError is not null)
+        {
+            Append("SYSTEM", "Voice input is not ready: " + startError);
+            _log("voice", startError);
+            _status("Voice input is not ready.");
+        }
+        else _status("Listening. Press STOP to finish. Speak now.");
+        OnVoiceChanged();
+    }
+
+    private async Task ToggleVoiceAsync()
+    {
+        string? error = await _voice.SetAutoSpeakAsync(!_voice.AutoSpeak);
+        if (IsDisposed) return;
+        if (error is not null)
+        {
+            Append("SYSTEM", "The voice setting was not saved: " + error);
+            _log("voice", error);
+            _status("The voice setting was not saved.");
+        }
+        else
+        {
+            _status(_voice.AutoSpeak ? "Voice replies are on. JARVIS speaks Chef's answers." : "Voice replies are off.");
+        }
+        OnVoiceChanged();
+    }
+
+    private async Task SpeakReplyAsync(string text)
+    {
+        if (!_voice.AutoSpeak || !_voice.Enabled) return;
+        _status("Speaking the answer…");
+        string? error = await _voice.SpeakAsync(Theme.Clip(text, 1500));
+        if (IsDisposed) return;
+        if (error is not null)
+        {
+            Append("SYSTEM", "Voice reply failed: " + error);
+            _log("voice", "Voice reply failed: " + error);
+            _status("Voice reply failed. The text answer is above.");
+        }
+        else _status("Speaking. Press MIC to interrupt and talk.");
     }
 
     private void Append(string role, string text)
@@ -135,7 +242,13 @@ internal sealed class ChatView : UserControl
         try
         {
             string reply = await _runtime.Agents.AskChefAsync(text, "main");
-            if (!string.IsNullOrWhiteSpace(reply)) { Append("CHEF", reply); _log("chef", reply); }
+            if (!string.IsNullOrWhiteSpace(reply))
+            {
+                Append("CHEF", reply);
+                _log("chef", reply);
+                // F1: voice-by-default. The reply is always shown as text too.
+                if (_voice.AutoSpeak && _voice.Enabled) _ = SpeakReplyAsync(reply);
+            }
         }
         catch (BridgeException e)
         {
@@ -176,9 +289,11 @@ internal sealed class ChatView : UserControl
         var chef = agents.FirstOrDefault(a => a.Role == AgentRoles.Chef);
         var waiting = agents.FirstOrDefault(a => a.State == "WaitingOnAgent");
         bool teamWorking = agents.Any(a => a.Role != AgentRoles.Chef && (a.IsBusy || a.State == "WaitingOnAgent"));
-        _core.Mood = _busy || (chef?.IsBusy ?? false) || teamWorking ? Mood.Busy : Mood.Idle;
-        _core.Headline = _busy || (chef?.IsBusy ?? false) ? "PROCESSING" : teamWorking ? (waiting != null ? "WAITING ON AGENT" : "TEAM ACTIVE") : "STANDING BY";
-        _core.Subline = waiting != null ? $"Waiting on {waiting.Name} → {waiting.WaitingOn}" : teamWorking ? "Agents are working in parallel" : "JARVIS · local first";
+        _core.EffectsOn = _runtime.Features.IsEnabled("F2");
+        _core.VoiceLevel = _voice.Level;
+        _core.Mood = _voice.IsSpeaking || _voice.IsRecording ? Mood.Busy : (_busy || (chef?.IsBusy ?? false) || teamWorking ? Mood.Busy : Mood.Idle);
+        _core.Headline = _voice.IsRecording ? "LISTENING" : _voice.IsSpeaking ? "SPEAKING" : (_busy || (chef?.IsBusy ?? false) ? "PROCESSING" : teamWorking ? (waiting != null ? "WAITING ON AGENT" : "TEAM ACTIVE") : "STANDING BY");
+        _core.Subline = _voice.IsRecording ? "Press STOP to finish" : _voice.IsSpeaking ? "Press MIC to interrupt" : waiting != null ? $"Waiting on {waiting.Name} → {waiting.WaitingOn}" : teamWorking ? "Agents are working in parallel" : "JARVIS · local first";
         _core.Invalidate();
     }
 }

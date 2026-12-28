@@ -17,11 +17,11 @@ from .config import jarvis_home
 # Audit status: DONE (C1, C4, C5, D1) + PARTIAL = has working code today -> on.
 _ON_TODAY = (
     "A1 A2 A3 A4 A5 A6 A7 A8 B1 B2 B3 B4 B5 B6 B7 C1 C2 C3 C4 C5 C6 D1 D2 D3 D4 E1 E2 E3 E4 E5 E6 "
-    "F1 F2 F4 G1 G2 G3 G4 H1 H2 H3 H4 H5 H8 J1 K2 K11 K12"
+    "F1 F2 F3 F4 G1 G2 G3 G4 H1 H2 H3 H4 H5 H8 J1 K2 K11 K12"
 )
 # Audit status: MISSING = no code today -> off until its group is built.
 _OFF_TODAY = (
-    "F3 H6 H7 I1 I2 J2 J3 J4 J5 J6 "
+    "H6 H7 I1 I2 J2 J3 J4 J5 J6 "
     "K1 K3 K4 K5 K6 K7 K8 K9 K10"
 )
 

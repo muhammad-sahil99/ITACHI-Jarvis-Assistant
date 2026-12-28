@@ -52,18 +52,20 @@ public sealed class LlmAgentBrain : IAgentBrain
     private readonly string? _model;
     private readonly string? _provider;
     private readonly FeatureFlags _features;
+    private readonly Func<string, AgentPermissions>? _permissions;
 
-    public LlmAgentBrain(IAiChat chat, string? model = null, string? provider = null, FeatureFlags? features = null)
+    public LlmAgentBrain(IAiChat chat, string? model = null, string? provider = null, FeatureFlags? features = null, Func<string, AgentPermissions>? permissions = null)
     {
         _chat = chat;
         _model = model;
         _provider = provider;
         _features = features ?? new FeatureFlags();
+        _permissions = permissions;
     }
 
     public async Task<AgentDecision> DecideAsync(AgentTurnContext context, CancellationToken ct = default)
     {
-        var messages = BuildMessages(context, _features);
+        var messages = BuildMessages(context, _features, _permissions);
         // D4: each role gets its own purpose, so routing.model_preferences can pick a model per role.
         string? purpose = _features.IsEnabled("D4") ? PurposeFor(context.Profile.Role) : null;
         string reply = await ChatAsync(messages, purpose, ct).ConfigureAwait(false);
@@ -117,7 +119,7 @@ public sealed class LlmAgentBrain : IAgentBrain
         catch (JsonException) { return false; }
     }
 
-    public static List<AiChatMessage> BuildMessages(AgentTurnContext context, FeatureFlags? features = null)
+    public static List<AiChatMessage> BuildMessages(AgentTurnContext context, FeatureFlags? features = null, Func<string, AgentPermissions>? permissions = null)
     {
         var p = context.Profile;
         var flags = features ?? new FeatureFlags();
@@ -195,13 +197,15 @@ public sealed class LlmAgentBrain : IAgentBrain
         if (flags.IsEnabled("E4")) sb.AppendLine("- E4 fix knowledge: when one method fails and a later method works, the harness remembers the fix and tries it before other fallbacks next time. History also appears in the episode list; it is not a new order.");
         if (flags.IsEnabled("C2"))
         {
-            var perms = AgentRoster.PermissionsFor(p.Role);
+            var perms = permissions?.Invoke(p.Role) ?? AgentRoster.PermissionsFor(p.Role);
             string allowed = perms.AllowedTools.Contains("*") ? "all tools" : string.Join(", ", perms.AllowedTools);
             sb.AppendLine($"- C2 role limits: your role {p.Role} may use only these tools: {allowed}; up to {perms.MaxActionsPerTurn} actions and {perms.MaxSecondsPerTurn} seconds per turn. A tool outside your role fails. Ranks are Chef (principal), team leader, specialist, worker: you can assign tasks only to a teammate of equal or lower rank.");
         }
         if (flags.IsEnabled("C3")) sb.AppendLine("- C3 task dependencies: a delegation may include dependsOn:[taskId or exact title of an earlier task]. That task starts only after all its dependencies are done. Never create a dependency cycle.");
         if (flags.IsEnabled("C6")) sb.AppendLine("- C6 web research and coding: web.search {query,max_results?} returns result titles, links and snippets; web.fetch {url,max_chars?,expect?} reads a public page as text (no login; private hosts are blocked). Use these for open research. For files or code, add a teammate with role coder in formTeam (it may use file.* and terminal.* tools).");
         if (flags.IsEnabled("D4")) sb.AppendLine("- D4 model routing: each role and each easy or hard task routes to the model chosen in routing settings; just do the work well.");
+        if (flags.IsEnabled("F3")) sb.AppendLine("- F3 holo windows: holo.show {title,summary,points:[text or {label,text}],kind?} opens an explanation window in the desktop app for the user. kind is explain, plan, compare or result; up to 12 short points. Use it to explain a plan, a comparison or a result clearly. It only displays text; it changes nothing.");
+        if (flags.IsEnabled("F4")) sb.AppendLine("- F4 Control Center: ui.open {view} shows a panel for the user. Views: chat, agents, teams, terminal, memory, skills, connectors, models, usage, activity, permissions, sandbox. You cannot change permissions or settings; only the user can. Use it when a question is about one of those panels.");
         sb.AppendLine("Messages use kinds: task.update, status.reply, help.request, help.reply. Delegations send task.assign asynchronously; never wait in a loop for a reply. When delegating, include one delegation per teammate with a clear goal.");
 
         var messages = new List<AiChatMessage> { new("system", sb.ToString()) };

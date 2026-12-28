@@ -1,0 +1,232 @@
+using System.Text.Json;
+using Jarvis.App.Ui;
+using Jarvis.Core.Bridge;
+
+namespace Jarvis.App;
+
+/// <summary>
+/// F1: the voice loop in the cockpit. Speak sends text to the sidecar's neural TTS and
+/// plays the mp3 through Windows audio. Listen records the microphone with MCI, then asks
+/// the sidecar to transcribe the WAV. Interruption stops playback at once. Every failure
+/// is reported as an error text; nothing pretends it played or heard anything.
+/// </summary>
+internal sealed class VoiceController
+{
+    private readonly AppRuntime _runtime;
+    private readonly SoundBank _sounds;
+    private bool _available, _sttAvailable, _autoSpeak;
+    private string _voiceName = "", _sttModel = "", _note = "";
+    private bool _speaking, _listening, _recording, _busy;
+    private int _speakSerial;
+    private string _recordingPath = "";
+
+    public VoiceController(AppRuntime runtime, SoundBank sounds)
+    {
+        _runtime = runtime;
+        _sounds = sounds;
+    }
+
+    public event Action? Changed;
+
+    public bool Enabled => _runtime.Features.IsEnabled("F1");
+    public bool Available => Enabled && _available;
+    public bool SttAvailable => Enabled && _sttAvailable;
+    public bool AutoSpeak => _autoSpeak;
+    public string VoiceName => _voiceName;
+    public string SttModel => _sttModel;
+    public string Note => _note;
+    public bool IsSpeaking => _speaking;
+    public bool IsListening => _listening;
+    public bool IsRecording => _recording;
+    public bool IsBusy => _busy;
+
+    /// <summary>0..1 level for the HUD; it rises while JARVIS speaks or listens.</summary>
+    public float Level => _speaking ? 0.85f : _listening ? 0.6f : 0f;
+
+    private void Notify() { try { Changed?.Invoke(); } catch { } }
+
+    private static string Str(JsonElement obj, string key) =>
+        obj.ValueKind == JsonValueKind.Object && obj.TryGetProperty(key, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() ?? "" : "";
+
+    private void ApplyStatus(JsonElement status)
+    {
+        if (status.ValueKind != JsonValueKind.Object) return;
+        _available = status.TryGetProperty("available", out var a) && a.ValueKind == JsonValueKind.True;
+        _sttAvailable = status.TryGetProperty("stt_available", out var s) && s.ValueKind == JsonValueKind.True;
+        _autoSpeak = status.TryGetProperty("auto_speak", out var auto) && auto.ValueKind == JsonValueKind.True;
+        _voiceName = Str(status, "voice");
+        _sttModel = Str(status, "stt_model");
+        _note = Str(status, "note");
+    }
+
+    public async Task RefreshAsync()
+    {
+        if (!Enabled) { _available = false; _note = "The F1 voice switch is off."; Notify(); return; }
+        try
+        {
+            var data = await _runtime.Bridge.CallAsync("voice.status", null, TimeSpan.FromSeconds(15)).ConfigureAwait(true);
+            ApplyStatus(data);
+        }
+        catch (BridgeException e)
+        {
+            _available = false;
+            _note = e.Message;
+        }
+        catch (Exception)
+        {
+            _available = false;
+            _note = "Voice status could not be read.";
+        }
+        Notify();
+    }
+
+    public async Task<string?> SetAutoSpeakAsync(bool autoSpeak)
+    {
+        if (!Enabled) return "The F1 voice switch is off.";
+        try
+        {
+            var data = await _runtime.Bridge.CallAsync("voice.preferences", new Dictionary<string, object?> { ["patch"] = new Dictionary<string, object?> { ["auto_speak"] = autoSpeak } }, TimeSpan.FromSeconds(15)).ConfigureAwait(true);
+            if (data.ValueKind == JsonValueKind.Object && data.TryGetProperty("status", out var status)) ApplyStatus(status);
+            Notify();
+            return null;
+        }
+        catch (BridgeException e)
+        {
+            Notify();
+            return e.Message;
+        }
+        catch (Exception e)
+        {
+            Notify();
+            return e.Message;
+        }
+    }
+
+    /// <summary>Stop any speech or recording at once. Used for interruption before listening.</summary>
+    public void Interrupt()
+    {
+        _speakSerial++;
+        if (_speaking)
+        {
+            VoiceIo.StopPlayback();
+            _speaking = false;
+            Notify();
+        }
+    }
+
+    /// <summary>Speak text with neural TTS. Returns an error text, or null when the audio started.</summary>
+    public async Task<string?> SpeakAsync(string text)
+    {
+        if (!Enabled) return null;
+        if (string.IsNullOrWhiteSpace(text)) return null;
+        if (!_available)
+        {
+            await RefreshAsync().ConfigureAwait(true);
+            if (!_available) return _note.Length > 0 ? _note : "Natural voice needs an OpenAI key in Models.";
+        }
+        if (_busy) return "A voice request is already running.";
+        _busy = true;
+        try
+        {
+            // A new reply replaces the old speech: interruption, never two voices at once.
+            Interrupt();
+            var data = await _runtime.Bridge.CallAsync("voice.speak", new Dictionary<string, object?> { ["text"] = text }, TimeSpan.FromSeconds(90)).ConfigureAwait(true);
+            string path = Str(data, "path");
+            if (path.Length == 0) return "The voice provider returned no audio file.";
+            string error = VoiceIo.PlayFile(path);
+            if (error.Length > 0) return error;
+            _speaking = true;
+            int serial = ++_speakSerial;
+            Notify();
+            // MCI gives no end callback. Estimate the end from the text length; a newer
+            // reply or an interruption bumps the serial, so a stale timer does nothing.
+            int ms = (int)(Math.Clamp(text.Length / 14.0, 1.5, 60.0) * 1000);
+            _ = Task.Run(async () =>
+            {
+                await Task.Delay(ms).ConfigureAwait(false);
+                if (serial == _speakSerial)
+                {
+                    _speaking = false;
+                    Notify();
+                }
+            });
+            return null;
+        }
+        catch (BridgeException e)
+        {
+            return e.Message;
+        }
+        catch (Exception e)
+        {
+            return e.Message;
+        }
+        finally
+        {
+            _busy = false;
+            Notify();
+        }
+    }
+
+    public void MarkSpeaking(bool speaking)
+    {
+        _speaking = speaking;
+        Notify();
+    }
+
+    /// <summary>Start recording from the microphone. Returns an error text, or null when recording.</summary>
+    public string? StartListening()
+    {
+        if (!Enabled) return "The F1 voice switch is off.";
+        if (_recording) return null;
+        if (!_sttAvailable)
+        {
+            _ = RefreshAsync();
+            return "Speech-to-text needs an OpenAI key in Models.";
+        }
+        Interrupt();
+        string error = VoiceIo.StartRecording();
+        if (error.Length > 0) return error;
+        _recording = true;
+        _listening = true;
+        _recordingPath = Path.Combine(_runtime.Home, "voice", "input-" + DateTime.Now.ToString("yyyyMMdd-HHmmss") + ".wav");
+        _sounds.Play("listen");
+        Notify();
+        return null;
+    }
+
+    /// <summary>Stop recording and transcribe the WAV. Returns (text, error).</summary>
+    public async Task<(string? Text, string? Error)> StopListeningAsync()
+    {
+        if (!_recording) return (null, "The microphone is not recording.");
+        string path = _recordingPath;
+        _recording = false;
+        _listening = false;
+        Notify();
+        string recordError = VoiceIo.StopRecording(path);
+        if (recordError.Length > 0)
+        {
+            _sounds.Play("error");
+            return (null, recordError);
+        }
+        return await TranscribeAsync(path).ConfigureAwait(true);
+    }
+
+    public async Task<(string? Text, string? Error)> TranscribeAsync(string path)
+    {
+        try
+        {
+            var data = await _runtime.Bridge.CallAsync("voice.transcribe", new Dictionary<string, object?> { ["path"] = path }, TimeSpan.FromSeconds(120)).ConfigureAwait(true);
+            string text = Str(data, "text").Trim();
+            if (text.Length == 0) return (null, "The speech provider returned no text.");
+            return (text, null);
+        }
+        catch (BridgeException e)
+        {
+            return (null, e.Message);
+        }
+        catch (Exception e)
+        {
+            return (null, e.Message);
+        }
+    }
+}

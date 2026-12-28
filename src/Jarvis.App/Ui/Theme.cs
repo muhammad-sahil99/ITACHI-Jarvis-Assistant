@@ -216,8 +216,13 @@ internal sealed class CardPanel : Panel
 /// </summary>
 internal sealed class CockpitCore : Control
 {
+    // F2: a sphere of particles on a Fibonacci lattice. It is computed once and only drawn per frame.
+    private const int ParticleCount = 1400;
+    private static readonly (float X, float Y, float Z)[] SpherePoints = BuildSphere(ParticleCount);
     private readonly System.Windows.Forms.Timer _timer = new() { Interval = 40 };
     private float _angle;
+    private float _voiceLevel;
+    private float _pulse;
     private Mood _mood = Mood.Idle;
     private string _headline = "STANDING BY";
     private string _subline = "JARVIS · local first";
@@ -228,13 +233,41 @@ internal sealed class CockpitCore : Control
     public string Headline { get => _headline; set { if (_headline != value) { _headline = value; Invalidate(); } } }
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
     public string Subline { get => _subline; set { if (_subline != value) { _subline = value; Invalidate(); } } }
+    /// <summary>F1/F2: 0..1 voice level. The sphere grows and brightens while JARVIS speaks or listens.</summary>
+    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
+    public float VoiceLevel { get => _voiceLevel; set { float v = Math.Clamp(value, 0f, 1f); if (Math.Abs(_voiceLevel - v) > 0.01f) { _voiceLevel = v; Invalidate(); } } }
+    /// <summary>F2: when false the particle sphere, wires and sound are not drawn (switch F2 off).</summary>
+    [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
+    public bool EffectsOn { get; set; } = true;
+
+    private static (float X, float Y, float Z)[] BuildSphere(int count)
+    {
+        var points = new (float, float, float)[count];
+        double golden = Math.PI * (3.0 - Math.Sqrt(5.0));
+        for (int i = 0; i < count; i++)
+        {
+            double y = 1.0 - (i / (double)(count - 1)) * 2.0;
+            double r = Math.Sqrt(Math.Max(0.0, 1.0 - y * y));
+            double theta = golden * i;
+            points[i] = ((float)(Math.Cos(theta) * r), (float)y, (float)(Math.Sin(theta) * r));
+        }
+        return points;
+    }
 
     public CockpitCore()
     {
         SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint | ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw | ControlStyles.SupportsTransparentBackColor, true);
         BackColor = Theme.Bg;
         MinimumSize = new Size(220, 200);
-        _timer.Tick += (_, _) => { _angle += _mood == Mood.Busy ? 3.4f : 0.35f; if (_angle > 360f) _angle -= 360f; Invalidate(); };
+        _timer.Tick += (_, _) =>
+        {
+            float spin = _mood == Mood.Busy ? 3.4f : 0.35f;
+            if (_voiceLevel > 0f) spin += 1.6f * _voiceLevel;
+            _angle += spin;
+            if (_angle > 360f) _angle -= 360f;
+            if (_voiceLevel > 0f) { _pulse += 6f; if (_pulse > 360f) _pulse -= 360f; }
+            Invalidate();
+        };
     }
 
     protected override void OnHandleCreated(EventArgs e) { base.OnHandleCreated(e); _timer.Start(); }
@@ -242,6 +275,61 @@ internal sealed class CockpitCore : Control
     protected override void Dispose(bool disposing) { if (disposing) _timer.Dispose(); base.Dispose(disposing); }
 
     private Color Accent => _mood switch { Mood.Busy => Theme.Violet, Mood.Alert => Theme.Red, _ => Theme.Cyan };
+
+    private void DrawParticles(Graphics g, int cx, int cy, int radius, Color accent)
+    {
+        // F2: project the rotating sphere with one simple perspective step.
+        double ay = _angle * Math.PI / 180.0;
+        double ax = 0.42 + Math.Sin(_angle * Math.PI / 360.0) * 0.12;
+        float cosY = (float)Math.Cos(ay), sinY = (float)Math.Sin(ay);
+        float cosX = (float)Math.Cos(ax), sinX = (float)Math.Sin(ax);
+        float sphereR = radius * (0.56f + 0.10f * _voiceLevel + 0.02f * (float)Math.Sin(_pulse * Math.PI / 180.0));
+        // Three depth buckets with one brush each keep the per-frame cost low for all 1400 points.
+        int nearAlpha = Math.Min(255, (int)(170 + 80 * _voiceLevel));
+        int midAlpha = Math.Min(255, (int)(100 + 60 * _voiceLevel));
+        int farAlpha = Math.Min(255, (int)(46 + 40 * _voiceLevel));
+        using var far = new SolidBrush(Color.FromArgb(farAlpha, accent));
+        using var mid = new SolidBrush(Color.FromArgb(midAlpha, accent));
+        using var near = new SolidBrush(Color.FromArgb(nearAlpha, accent));
+        for (int i = 0; i < SpherePoints.Length; i++)
+        {
+            var (px, py, pz) = SpherePoints[i];
+            float x1 = px * cosY + pz * sinY;
+            float z1 = -px * sinY + pz * cosY;
+            float y2 = py * cosX - z1 * sinX;
+            float z2 = py * sinX + z1 * cosX;
+            float depth = (z2 + 1.5f) / 2.5f; // 0.2..1 (near is 1)
+            float scale = 0.72f + 0.28f * depth;
+            float sx = cx + x1 * sphereR * scale;
+            float sy = cy + y2 * sphereR * scale;
+            if (depth > 0.72f) g.FillRectangle(near, sx - 1.1f, sy - 1.1f, 2.2f, 2.2f);
+            else if (depth > 0.48f) g.FillRectangle(mid, sx - 0.8f, sy - 0.8f, 1.6f, 1.6f);
+            else g.FillRectangle(far, sx - 0.6f, sy - 0.6f, 1.2f, 1.2f);
+        }
+    }
+
+    private void DrawWires(Graphics g, int cx, int cy, int radius, Color accent)
+    {
+        // F2: signal wires that connect the core to the left rail and the right roster.
+        float life = (_angle % 360f) / 360f;
+        for (int side = 0; side < 2; side++)
+        {
+            float endX = side == 0 ? 4f : Width - 4f;
+            for (int wire = 0; wire < 3; wire++)
+            {
+                float startY = cy + (wire - 1) * radius * 0.26f;
+                float endY = cy + (wire - 1) * 26f;
+                using var pen = new Pen(Color.FromArgb(44, accent), 1f) { DashStyle = DashStyle.Dot };
+                g.DrawBezier(pen, cx + (side == 0 ? -radius : radius), startY, cx + (side == 0 ? -radius * 1.3f : radius * 1.3f), startY, endX, endY, endX, endY);
+                // A small pulse travels along each wire; it moves faster and brighter with the voice level.
+                float t = (life * (1f + _voiceLevel * 2f) + wire * 0.33f) % 1f;
+                float px = (cx + (side == 0 ? -radius * 0.82f : radius * 0.82f)) * (1 - t) + endX * t;
+                float py = (cy + (wire - 1) * radius * 0.22f) * (1 - t) + endY * t;
+                using var dot = new SolidBrush(Color.FromArgb(150 + (int)(80 * _voiceLevel), accent));
+                g.FillEllipse(dot, px - 2f, py - 2f, 4f, 4f);
+            }
+        }
+    }
 
     protected override void OnPaint(PaintEventArgs e)
     {
@@ -251,6 +339,12 @@ internal sealed class CockpitCore : Control
         int cx = Width / 2, cy = Height / 2;
         int radius = Math.Max(40, Math.Min(Width, Height) / 2 - 16);
         Color accent = Accent;
+
+        if (EffectsOn)
+        {
+            DrawWires(g, cx, cy, radius, accent);
+            DrawParticles(g, cx, cy, radius, accent);
+        }
 
         // Faint radial spokes.
         using (var spoke = new Pen(Color.FromArgb(26, Theme.Line), 1))

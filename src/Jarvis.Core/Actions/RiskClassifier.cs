@@ -105,6 +105,9 @@ public static class RiskClassifier
             return ("write", "changes screen or page state");
         }
 
+        if (m == "ui.open" || m == "holo.show") return ("read", "shows a panel or explanation window to the user; changes nothing");
+        if (m == "permission.change") return ("confirm", "a permission change always needs the user's approval");
+
         if (m == "ai.vision") return ("read", "reads an image with a vision model");
 
         if (m.StartsWith("web.", StringComparison.Ordinal))

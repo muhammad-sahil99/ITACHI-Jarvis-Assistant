@@ -17,11 +17,13 @@ from .automation.service import (
 )
 from .bridge import BridgeError, BridgeServer
 from .config import ConfigStore, jarvis_home
+from .control import VIEWS, ControlError, normalize_view, sandbox_status, view_list
 from .connectors.base import ConnectorError, ConnectorStatus
 from .connectors.catalog import ConnectorRegistry
 from .connectors.secrets import SecretStoreError
 from .features import FeatureError, FeatureStore
 from .fixes_store import FixError, delete_fix, find_fixes, load_fixes, record_fix
+from .holo import HoloError, HoloStore
 from .local_api import LocalApiError, LocalApiServer
 from .mcp import McpError, McpManager
 from .migrations import DATA_VERSION, MigrationError, run_migrations
@@ -84,6 +86,7 @@ class Dispatcher:
         )
         self._capture: dict[str, Any] | None = None
         self.mcp = McpManager(self.home)
+        self.holo = HoloStore()
         self._api: LocalApiServer | None = None
         self.voice = VoiceService(openai_key, self.home, transport=transport, keys_getter=openai_keys, features=lambda fid: self._features().is_enabled(fid))
         self.connectors = ConnectorRegistry(
@@ -119,6 +122,10 @@ class Dispatcher:
             "connectors.take_over": lambda p: self.connectors.take_over(self._str(p, "connector_id")),
             "connectors.hand_back": lambda p: self.connectors.hand_back(self._str(p, "connector_id")),
             "voice.status": lambda p: self.voice.status(), "voice.speak": lambda p: self.voice.speak(self._str(p, "text"), p.get("out_path")),
+            "voice.transcribe": self.voice_transcribe, "voice.preferences": self.voice_preferences,
+            "sound.list": self.sound_list,
+            "holo.show": self.holo_show, "holo.list": self.holo_list,
+            "ui.views": self.ui_views, "ui.open": self.ui_open, "sandbox.status": self.sandbox_status_route,
             "features.get": self.features_get, "features.set": self.features_set,
             "vault.status": self.vault_status,
             "tools.list": self.tools_list,
@@ -164,6 +171,8 @@ class Dispatcher:
             raise BridgeError(exc.code, exc.message) from exc
         except (SkillError, FixError, PluginActionError, McpError, LocalApiError) as exc:
             raise BridgeError(exc.code, exc.message) from exc
+        except (HoloError, ControlError) as exc:
+            raise BridgeError("bad_request", str(exc)) from exc
         except VoiceError as exc:
             raise BridgeError(exc.code, exc.message) from exc
         except SecretStoreError as exc:
@@ -387,6 +396,10 @@ class Dispatcher:
             return rest in WEB_OPS and features.is_enabled("C6")
         if prefix == "memory":
             return rest in ("remember", "forget")
+        if prefix == "ui":
+            return rest == "open" and features.is_enabled("F4")
+        if prefix == "holo":
+            return rest == "show" and features.is_enabled("F3")
         return False
 
     def skills_list(self, _p: dict[str, Any]) -> dict[str, Any]:
@@ -674,6 +687,52 @@ class Dispatcher:
             return {"ok": True, "method": "api.status", "running": False, "host": "127.0.0.1", "port": 0, "token_path": ""}
         return {**self._api.status(), "method": "api.status"}
 
+    # ---------- F1 voice, F2 sounds, F3 holo windows, F4 Control Center ----------
+    def voice_transcribe(self, p: dict[str, Any]) -> dict[str, Any]:
+        self._require("F1", "voice input and speech")
+        return self.voice.transcribe(p.get("path"), p.get("language"), p.get("prompt"))
+
+    def voice_preferences(self, p: dict[str, Any]) -> dict[str, Any]:
+        self._require("F1", "voice input and speech")
+        patch = p.get("patch")
+        prefs = self.voice.set_preferences(patch) if patch is not None else self.voice.preferences()
+        return {"ok": True, "preferences": prefs, "status": self.voice.status()}
+
+    def sound_list(self, _p: dict[str, Any]) -> dict[str, Any]:
+        self._require("F2", "HUD sounds")
+        from .audio_fx import ensure_sounds
+
+        sounds = ensure_sounds(self.home)
+        return {"ok": True, "sounds": sounds, "count": len(sounds)}
+
+    def holo_show(self, p: dict[str, Any]) -> dict[str, Any]:
+        self._require("F3", "holo windows")
+        raw = p.get("panel") if isinstance(p.get("panel"), dict) else {
+            key: p[key] for key in ("title", "summary", "points", "kind", "source") if key in p
+        }
+        panel = self.holo.show(raw)
+        self.emit("holo.show", panel)
+        return {"ok": True, "method": "holo.show", "panel": panel}
+
+    def holo_list(self, _p: dict[str, Any]) -> dict[str, Any]:
+        self._require("F3", "holo windows")
+        return {"ok": True, "panels": self.holo.list()}
+
+    def ui_views(self, _p: dict[str, Any]) -> dict[str, Any]:
+        self._require("F4", "Control Center")
+        return {"ok": True, "views": view_list()}
+
+    def ui_open(self, p: dict[str, Any]) -> dict[str, Any]:
+        self._require("F4", "Control Center")
+        view = normalize_view(p.get("view"))
+        title = VIEWS[view]["title"]
+        self.emit("ui.open", {"view": view, "title": title})
+        return {"ok": True, "method": "ui.open", "view": view, "title": title}
+
+    def sandbox_status_route(self, _p: dict[str, Any]) -> dict[str, Any]:
+        self._require("F4", "Control Center")
+        return {"ok": True, **sandbox_status()}
+
     # ---------- switches and real tool names ----------
     def _make_feature_store(self) -> FeatureStore | None:
         return None
@@ -776,6 +835,7 @@ class Dispatcher:
             "skills": ["skill.run", "skill.record", "skill.list"] if features.is_enabled("E2") else [],
             "connectors": {cid: [f"connector.{cid}.{action}" for action in actions] for cid, actions in self.connectors.actions().items()},
             "memory": ["memory.remember", "memory.forget"],
+            "ui": (["ui.open"] if features.is_enabled("F4") else []) + (["holo.show"] if features.is_enabled("F3") else []),
         }
 
     def shutdown(self, _p: dict[str, Any]) -> dict[str, Any]:

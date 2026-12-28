@@ -21,6 +21,7 @@ public sealed class AgentTeamSystem : IAsyncDisposable
     private readonly object _logLock = new();
     private readonly string? _logPath;
     private readonly IReadOnlyDictionary<string, AgentPermissions>? _permissionOverrides;
+    private readonly Func<AgentProfile, AgentPermissions?>? _permissionLookup;
     private readonly FeatureFlags _features;
 
     public IAgentBrain Brain { get; }
@@ -31,7 +32,8 @@ public sealed class AgentTeamSystem : IAsyncDisposable
     public event Action<string>? UserFacing;
 
     public AgentTeamSystem(IAgentBrain brain, TaskHarness harness, MemoryStore memory, string? eventLogPath = null,
-        IReadOnlyDictionary<string, AgentPermissions>? permissions = null, FeatureFlags? features = null)
+        IReadOnlyDictionary<string, AgentPermissions>? permissions = null, FeatureFlags? features = null,
+        Func<AgentProfile, AgentPermissions?>? permissionLookup = null)
     {
         Brain = brain;
         Harness = harness;
@@ -39,6 +41,7 @@ public sealed class AgentTeamSystem : IAsyncDisposable
         _logPath = eventLogPath;
         // C2: optional per-name or per-role permission overrides on top of the role defaults.
         _permissionOverrides = permissions ?? new Dictionary<string, AgentPermissions>(StringComparer.OrdinalIgnoreCase);
+        _permissionLookup = permissionLookup;
         _features = features ?? new FeatureFlags();
         if (!string.IsNullOrWhiteSpace(_logPath)) Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(_logPath))!);
         var chef = new AgentActor(this, new AgentProfile("Chef", AgentRoles.Chef, AgentRoster.InstructionsFor(AgentRoles.Chef)));
@@ -93,6 +96,9 @@ public sealed class AgentTeamSystem : IAsyncDisposable
             if (_permissionOverrides.TryGetValue(profile.Name, out var byName)) return byName;
             if (_permissionOverrides.TryGetValue(profile.Role, out var byRole)) return byRole;
         }
+        // F4: saved role permission overrides from the Control Center apply live.
+        var saved = _permissionLookup?.Invoke(profile);
+        if (saved is not null) return saved;
         return AgentRoster.PermissionsFor(profile.Role);
     }
 

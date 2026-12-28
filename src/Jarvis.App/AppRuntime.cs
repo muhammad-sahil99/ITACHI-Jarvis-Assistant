@@ -19,15 +19,17 @@ public sealed class AppRuntime : IAsyncDisposable
     public ApprovalBroker Approvals { get; }
     public UserPromptBroker Prompts { get; }
     public FeatureFlags Features { get; }
+    /// <summary>F4: saved role permission overrides (permissions.json).</summary>
+    public RolePermissionStore Permissions { get; }
     public TaskHarness Harness { get; }
     public LlmAgentBrain Brain { get; }
     public AgentTeamSystem Agents { get; }
 
     public string PythonCommand => $"{Path.GetFileName(PythonExecutable)} · protocol {BridgeClient.ProtocolVersion}";
 
-    private AppRuntime(string home, string pythonDir, string pythonExe, BridgeClient bridge, MemoryStore memory, LeaseManager leases, ApprovalBroker approvals, UserPromptBroker prompts, FeatureFlags features, TaskHarness harness, LlmAgentBrain brain, AgentTeamSystem agents)
+    private AppRuntime(string home, string pythonDir, string pythonExe, BridgeClient bridge, MemoryStore memory, LeaseManager leases, ApprovalBroker approvals, UserPromptBroker prompts, FeatureFlags features, RolePermissionStore permissions, TaskHarness harness, LlmAgentBrain brain, AgentTeamSystem agents)
     {
-        Home = home; PythonDir = pythonDir; PythonExecutable = pythonExe; Bridge = bridge; Memory = memory; Leases = leases; Approvals = approvals; Prompts = prompts; Features = features; Harness = harness; Brain = brain; Agents = agents;
+        Home = home; PythonDir = pythonDir; PythonExecutable = pythonExe; Bridge = bridge; Memory = memory; Leases = leases; Approvals = approvals; Prompts = prompts; Features = features; Permissions = permissions; Harness = harness; Brain = brain; Agents = agents;
         Providers = new ProviderClient(bridge);
     }
 
@@ -77,9 +79,11 @@ public sealed class AppRuntime : IAsyncDisposable
             var prompts = new UserPromptBroker();
             var ledger = features.IsEnabled("H2") ? new IdempotencyLedger(Path.Combine(home, "action-ledger.json")) : null;
             var harness = new TaskHarness(new BridgeActionGateway(bridge, memory), approvals, leases, ledger, prompts, features);
-            var brain = new LlmAgentBrain(new BridgeAiChat(bridge), features: features);
-            var agents = new AgentTeamSystem(brain, harness, memory, Path.Combine(home, "logs", "agents.jsonl"), features: features);
-            return new AppRuntime(home, pythonDir, pythonExe, bridge, memory, leases, approvals, prompts, features, harness, brain, agents);
+            var permissions = new RolePermissionStore(Path.Combine(home, "permissions.json"));
+            var brain = new LlmAgentBrain(new BridgeAiChat(bridge), features: features, permissions: role => features.IsEnabled("F4") ? permissions.EffectiveFor(role) : AgentRoster.PermissionsFor(role));
+            var agents = new AgentTeamSystem(brain, harness, memory, Path.Combine(home, "logs", "agents.jsonl"), features: features,
+                permissionLookup: profile => features.IsEnabled("F4") && permissions.Overrides.ContainsKey(profile.Role) ? permissions.EffectiveFor(profile.Role) : null);
+            return new AppRuntime(home, pythonDir, pythonExe, bridge, memory, leases, approvals, prompts, features, permissions, harness, brain, agents);
         }
         catch
         {

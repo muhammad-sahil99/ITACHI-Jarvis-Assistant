@@ -32,8 +32,12 @@ public sealed class MainForm : Form
     private readonly TerminalView _terminalView;
     private readonly MemoriesView _memoriesView;
     private readonly SkillsView _skillsView;
+    private readonly ControlCenterView _controlView;
     private readonly ActivityView _activity;
     private readonly GlowButton _stopAllButton;
+    private readonly SoundBank _sounds;
+    private readonly VoiceController _voice;
+    private HoloWindow? _holo;
     private bool _stopped;
     private readonly AgentRosterList _roster = new();
     private readonly TableLayoutPanel _centerLayout = new();
@@ -132,7 +136,7 @@ public sealed class MainForm : Form
         railCard.Controls.Add(railTitle);
         var sections = new (string Name, string Glyph)[]
         {
-            ("Chat", "◆"), ("Agents", "●"), ("Teams", "◌"), ("Terminal", ">_"), ("Memory", "◈"), ("Skills", "⚙"), ("Connectors", "⇄"), ("Models", "◇"), ("Usage", "▦"), ("Activity", "≡"),
+            ("Chat", "◆"), ("Agents", "●"), ("Teams", "◌"), ("Terminal", ">_"), ("Memory", "◈"), ("Skills", "⚙"), ("Connectors", "⇄"), ("Models", "◇"), ("Usage", "▦"), ("Activity", "≡"), ("Control", "◎"),
         };
         int y = 32;
         foreach (var (name, glyph) in sections)
@@ -228,7 +232,10 @@ public sealed class MainForm : Form
         promptWrap.Controls.Add(promptCard);
 
         var contentHost = new Panel { Dock = DockStyle.Fill, BackColor = Theme.Bg, Margin = new Padding(0) };
-        _chat = new ChatView(_runtime, _activity.Add, SetStatus);
+        // F1/F2: voice playback, microphone recording and local HUD sound effects.
+        _sounds = new SoundBank(_runtime);
+        _voice = new VoiceController(_runtime, _sounds);
+        _chat = new ChatView(_runtime, _activity.Add, SetStatus, _voice);
         _agentsView = new AgentsView(_runtime, _activity.Add, SetStatus);
         _teamsView = new TeamsView(_runtime, SetStatus);
         var connectorsView = new ConnectorsView(_runtime, _activity.Add, SetStatus);
@@ -237,10 +244,11 @@ public sealed class MainForm : Form
         _terminalView = new TerminalView(_runtime, text => _activity.Add("terminal", text), SetStatus);
         _memoriesView = new MemoriesView(_runtime, text => _activity.Add("memory", text), SetStatus);
         _skillsView = new SkillsView(_runtime, text => _activity.Add("skills", text), SetStatus);
+        _controlView = new ControlCenterView(_runtime, _activity.Add, SetStatus, OpenPanel);
         foreach (var (name, view) in new (string, Control)[]
         {
             ("Chat", _chat), ("Agents", _agentsView), ("Teams", _teamsView), ("Terminal", _terminalView), ("Memory", _memoriesView), ("Skills", _skillsView),
-            ("Connectors", connectorsView), ("Models", modelsView), ("Usage", _usageView), ("Activity", _activity),
+            ("Connectors", connectorsView), ("Models", modelsView), ("Usage", _usageView), ("Activity", _activity), ("Control", _controlView),
         })
         {
             view.Dock = DockStyle.Fill;
@@ -303,6 +311,8 @@ public sealed class MainForm : Form
         SelectSection("Chat");
         RefreshAgents(true);
         _activity.Add("system", "JARVIS desktop cockpit started. Python sidecar connected; protocol " + BridgeClient.ProtocolVersion + ".");
+        _ = _sounds.LoadAsync();
+        _ = _voice.RefreshAsync();
     }
 
     private static Button WindowButton(string glyph, bool close)
@@ -349,7 +359,45 @@ public sealed class MainForm : Form
         else if (section == "Terminal") _ = _terminalView.RefreshAsync();
         else if (section == "Memory") _ = _memoriesView.RefreshAsync();
         else if (section == "Skills") _ = _skillsView.RefreshAsync();
+        else if (section == "Control") _ = _controlView.RefreshAsync();
         else if (section == "Chat") RefreshAgents(true);
+    }
+
+    /// <summary>F4: view id from ui.open mapped to the matching cockpit section.</summary>
+    private void OpenPanel(string viewId)
+    {
+        string section = (viewId ?? "").Trim().ToLowerInvariant() switch
+        {
+            "chat" => "Chat", "agents" => "Agents", "teams" => "Teams", "terminal" => "Terminal",
+            "memory" => "Memory", "skills" => "Skills", "connectors" => "Connectors", "models" => "Models",
+            "usage" => "Usage", "activity" => "Activity", "permissions" => "Control", "sandbox" => "Control",
+            _ => "",
+        };
+        if (section.Length > 0 && _views.ContainsKey(section))
+        {
+            SelectSection(section);
+            SetStatus("Opened the " + section + " panel.");
+        }
+    }
+
+    /// <summary>F3: open one holo explanation window; a new panel replaces the old one.</summary>
+    private void ShowHolo(System.Text.Json.JsonElement panel)
+    {
+        if (!_runtime.Features.IsEnabled("F3")) return;
+        try
+        {
+            _holo?.Close();
+            var window = new HoloWindow(panel);
+            window.FormClosed += (_, _) => { if (ReferenceEquals(_holo, window)) _holo = null; };
+            _holo = window;
+            window.Show(this);
+            _activity.Add("holo", "Opened an explanation window: " + Theme.Clip(window.Text, 80));
+        }
+        catch (Exception e)
+        {
+            _activity.Add("holo", "The explanation window could not open: " + e.Message);
+        }
+        _sounds.Play("done");
     }
 
     // ---------- runtime events (background threads) ----------
@@ -364,12 +412,25 @@ public sealed class MainForm : Form
                 _chat.AddAssistantBroadcast(text);
                 _activity.Add("chef", text);
                 SetStatus("Chef posted an update.");
+                _sounds.Play("done");
+                if (_voice.AutoSpeak && _voice.Enabled) _ = SpeakBroadcastAsync(text);
             }));
         }
         catch { }
     }
 
     private void OnAgentUpdated(AgentSnapshot snapshot) => Interlocked.Exchange(ref _agentsDirty, 1);
+
+    private async Task SpeakBroadcastAsync(string text)
+    {
+        string? error = await _voice.SpeakAsync(Theme.Clip(text, 1500));
+        if (IsDisposed) return;
+        if (error is not null)
+        {
+            _activity.Add("voice", "Voice reply failed: " + error);
+            SetStatus("Voice reply failed. The text is in Chat.");
+        }
+    }
 
     private void OnApprovalRequested(ApprovalRequest request)
     {
@@ -389,7 +450,14 @@ public sealed class MainForm : Form
         try
         {
             string raw = data.ValueKind == System.Text.Json.JsonValueKind.Undefined ? "" : data.GetRawText();
-            BeginInvoke(new Action(() => _activity.Add("bridge", $"{name} {raw}")));
+            BeginInvoke(new Action(() =>
+            {
+                if (IsDisposed) return;
+                _activity.Add("bridge", $"{name} {raw}");
+                if (name == "holo.show") ShowHolo(data);
+                else if (name == "ui.open" && data.ValueKind == System.Text.Json.JsonValueKind.Object && data.TryGetProperty("view", out var view))
+                    OpenPanel(view.GetString() ?? "");
+            }));
         }
         catch { }
     }
@@ -425,6 +493,7 @@ public sealed class MainForm : Form
         _approveButton.Enabled = true;
         _denyButton.Enabled = true;
         _activity.Add("approval", $"Waiting for you: {request.Agent} → {request.Method} on {request.Target} (risk {request.Risk}).");
+        _sounds.Play("alert");
         _statusLeft.Text = "Approval needed: " + request.Method;
         UpdateApprovalBadge();
         _approveButton.Focus();
@@ -595,6 +664,8 @@ public sealed class MainForm : Form
     private void OnFormClosing(object? sender, FormClosingEventArgs e)
     {
         _uiTimer.Stop();
+        _voice.Interrupt();
+        try { _holo?.Close(); } catch { }
         if (_currentApproval is not null) { _runtime.Approvals.Resolve(_currentApproval.Id, false); _currentApproval = null; }
         while (_approvalQueue.Count > 0) _runtime.Approvals.Resolve(_approvalQueue.Dequeue().Id, false);
         if (_currentPrompt is not null) { _runtime.Prompts.Resolve(_currentPrompt.Id, null); _currentPrompt = null; }

@@ -61,6 +61,16 @@ public sealed class BridgeActionGateway : IActionGateway, ISkillSource, IFixKnow
                 bool ok = IsOk(data);
                 return new ActionResult(ok, Detail(data, ok ? $"{parts[1]} {parts[2]} completed. Waiting for read-back." : $"{parts[1]} {parts[2]} did not complete."), data, ok ? null : "connector_failed");
             }
+            if (method == "ui.open" || method == "holo.show")
+            {
+                // F3/F4: the sidecar checks the payload and the switch; the desktop app draws the panel.
+                var data = await _bridge.CallAsync(method, args, TimeSpan.FromSeconds(20), ct).ConfigureAwait(false);
+                bool ok = IsOk(data);
+                string detail = method == "ui.open"
+                    ? (ok ? $"Opened the {Str(data, "title")} panel." : "The panel was not opened.")
+                    : (ok ? "The explanation window was sent to the desktop app." : "The explanation window was not opened.");
+                return new ActionResult(ok, detail, data, ok ? null : "action_failed");
+            }
             if (method == "ai.vision")
             {
                 var data = await _bridge.CallAsync("ai.vision", args, TimeSpan.FromSeconds(180), ct).ConfigureAwait(false);
@@ -125,6 +135,27 @@ public sealed class BridgeActionGateway : IActionGateway, ISkillSource, IFixKnow
                 bool unverifiable = data.ValueKind == JsonValueKind.Object && ((data.TryGetProperty("unverifiable", out var u) && u.ValueKind == JsonValueKind.True) || (data.TryGetProperty("raw", out var raw) && raw.ValueKind == JsonValueKind.Object && raw.TryGetProperty("unverifiable", out var ru) && ru.ValueKind == JsonValueKind.True));
                 VerificationState state = unverifiable || StateText(data) == "unknown" ? VerificationState.Unknown : (verified ? VerificationState.Verified : VerificationState.Failed);
                 return new VerificationResult(verified, Detail(data, verified ? "Read-back confirmed the result." : "Read-back did not confirm the result."), data, state);
+            }
+            if (method == "ui.open")
+            {
+                // F4: read the real view list back and confirm the opened view is one of them.
+                if (!execution.Ok) return VerificationResult.FailedResult("The panel was not opened.");
+                var data = await _bridge.CallAsync("ui.views", null, TimeSpan.FromSeconds(20), ct).ConfigureAwait(false);
+                string view = Str(execution.Data, "view");
+                bool found = view.Length > 0 && data.ValueKind == JsonValueKind.Object && data.TryGetProperty("views", out var list) && list.ValueKind == JsonValueKind.Array
+                    && list.EnumerateArray().Any(v => Str(v, "id").Equals(view, StringComparison.OrdinalIgnoreCase));
+                return new VerificationResult(found, found ? $"The {view} panel is in the Control Center list." : "The opened view was not found on read-back.", data);
+            }
+            if (method == "holo.show")
+            {
+                // F3: read the kept panels back and confirm the same panel id and title exist.
+                if (!execution.Ok) return VerificationResult.FailedResult("The explanation window was not sent.");
+                var data = await _bridge.CallAsync("holo.list", null, TimeSpan.FromSeconds(20), ct).ConfigureAwait(false);
+                string id = execution.Data.ValueKind == JsonValueKind.Object && execution.Data.TryGetProperty("panel", out var panel) ? Str(panel, "id") : "";
+                string title = execution.Data.ValueKind == JsonValueKind.Object && execution.Data.TryGetProperty("panel", out var panel2) ? Str(panel2, "title") : "";
+                bool found = id.Length > 0 && data.ValueKind == JsonValueKind.Object && data.TryGetProperty("panels", out var panels) && panels.ValueKind == JsonValueKind.Array
+                    && panels.EnumerateArray().Any(p => Str(p, "id") == id && Str(p, "title") == title);
+                return new VerificationResult(found, found ? "The explanation panel was read back from the panel store." : "The explanation panel was not found on read-back.", data);
             }
             if (method == "ai.vision")
             {

@@ -24,12 +24,12 @@ class FeatureStoreTests(unittest.TestCase):
 
     def test_defaults_match_the_audit(self):
         self.assertEqual(len(DEFAULT_FEATURES), 67)
-        self.assertEqual(sum(1 for v in DEFAULT_FEATURES.values() if v), 48)  # A, B, E and H groups built
-        self.assertEqual(sum(1 for v in DEFAULT_FEATURES.values() if not v), 19)  # not built yet
+        self.assertEqual(sum(1 for v in DEFAULT_FEATURES.values() if v), 49)  # A, B, E, F and H groups built
+        self.assertEqual(sum(1 for v in DEFAULT_FEATURES.values() if not v), 18)  # not built yet
         self.assertTrue(DEFAULT_FEATURES["C1"])
         self.assertTrue(DEFAULT_FEATURES["A4"])
         self.assertTrue(DEFAULT_FEATURES["E2"])
-        self.assertFalse(DEFAULT_FEATURES["F3"])
+        self.assertTrue(DEFAULT_FEATURES["F3"])  # F group built
         self.assertEqual(self.store.load(), DEFAULT_FEATURES)
         self.assertFalse(self.store.path.exists())  # reading does not create the file
 
@@ -41,7 +41,7 @@ class FeatureStoreTests(unittest.TestCase):
         saved = json.loads(self.store.path.read_text(encoding="utf-8"))
         self.assertEqual(saved["version"], 1)
         self.assertTrue(saved["features"]["A4"])
-        self.assertFalse(saved["features"]["F3"])  # other switches keep their defaults
+        self.assertFalse(saved["features"]["H6"])  # other switches keep their defaults
         if os.name == "posix":
             self.assertEqual(stat.S_IMODE(self.store.path.stat().st_mode), 0o600)
         self.store.set("A4", False)
@@ -66,7 +66,7 @@ class FeatureStoreTests(unittest.TestCase):
         self.store.set("A4", True)
         raw = json.loads(self.store.path.read_text(encoding="utf-8"))
         # Simulate an older file that lacks most switches.
-        raw["features"] = {"A4": True, "E2": False}
+        raw["features"] = {"A4": True, "H6": False}
         self.store.path.write_text(json.dumps(raw), encoding="utf-8")
         merged = self.store.ensure()
         self.assertTrue(merged["A4"])
@@ -192,10 +192,10 @@ class SidecarFoundationRouteTests(unittest.TestCase):
         self.assertEqual(len(out["features"]), 67)
         self.assertTrue(out["features"]["A4"])
         self.assertTrue(out["features"]["E2"])
-        self.assertFalse(out["features"]["F3"])
-        out = self.disp.dispatch("features.set", {"feature_id": "F3", "enabled": True})
         self.assertTrue(out["features"]["F3"])
-        self.assertTrue(FeatureStore(self.home).is_enabled("F3"))
+        out = self.disp.dispatch("features.set", {"feature_id": "H6", "enabled": True})
+        self.assertTrue(out["features"]["H6"])
+        self.assertTrue(FeatureStore(self.home).is_enabled("H6"))
         with self.assertRaises(Exception) as bad_id:
             self.disp.dispatch("features.set", {"feature_id": "nope", "enabled": True})
         self.assertEqual(getattr(bad_id.exception, "code", ""), "bad_request")

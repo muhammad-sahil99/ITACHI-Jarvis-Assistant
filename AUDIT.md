@@ -185,10 +185,10 @@ No requirement is fully BLOCKED; the Linux-only limits are listed in `BLOCKERS.m
 
 | ID | Status | Evidence and gap |
 | --- | --- | --- |
-| F1 | PARTIAL | `voice.py` → OpenAI `gpt-4o-mini-tts` neural speech to an mp3 file, refuses to fall back to SAPI. Bridge route `voice.speak` exists. Gap: the app never calls it (no playback, no voice button); no microphone/STT, no streaming, no interruption, not voice-by-default; voice status is shown nowhere except `providers.get`. |
-| F2 | PARTIAL | `CockpitCore` HUD (rings, 60 ticks, arcs, 3 orbiting nodes, core gradient) reacts to idle/busy; agent roster; activity log. Gap: no thousands-of-particles sphere, no morphing, no voice reaction, no wires to side panels, no terminal panel, no sound effects. |
-| F3 | MISSING | No AI-opened holographic/3D explanation windows. |
-| F4 | PARTIAL | Provider, connector, usage, team and agent views exist; approval strip asks the user before `send/call/delete/spend/publish`. Gap: all views are opened by the user from the left rail, not by the AI; no permissions screen, no sandbox manager (Docker Desktop, WSL); no separate security check for permission changes beyond action approval. |
+| F1 | PARTIAL | `voice.py`: OpenAI `gpt-4o-mini-tts` neural speech (no SAPI fallback) and speech-to-text `POST /v1/audio/transcriptions` (multipart, 25 MB limit, D3 key failover, key scrubbing); `voice_prefs.json` (0600) with voice, STT model and `auto_speak` (voice-by-default, on when F1 is on); routes `voice.speak`, `voice.transcribe`, `voice.preferences`, `voice.status`. App: MIC and VOICE buttons in Chat, microphone recording and mp3 playback through Windows MCI (`winmm`), Chef replies spoken when voice is on, interruption stops playback before listening, voice errors shown as text. Tests: `test_voice_ui_f.py` (fake HTTP) for multipart body, failover, file/key errors, preferences, F1 switch. Gap: microphone, playback and interruption need real Windows audio and were not run or heard here; audio is not streamed (file per reply); two-way call audio is still not built. |
+| F2 | PARTIAL | `CockpitCore` draws a rotating 1400-point particle sphere (Fibonacci lattice, three depth buckets), signal wires with travelling pulses to the left rail and right roster, voice-level reaction and LISTENING/SPEAKING states; F2 switch hides the effects. `audio_fx.py` generates four short WAV tones (`listen`, `done`, `alert`, `error`) with the standard library into `JARVIS_HOME/sounds`; route `sound.list`; the app plays them with `PlaySound` on approval, done, listening and errors. Terminal panel was built in A4. Tests: `SoundF2Tests` (WAV validity, idempotent write, F2 switch). Gap: the HUD and sounds were not viewed or heard (no running WinForms app or audio here); no morphing animation beyond the voice-level scale. |
+| F3 | PARTIAL | `holo.py` validates and stores explanation panels (title, summary, up to 12 points, kind, size caps) and keeps the last 20; routes `holo.show` / `holo.list`; `holo.show` emits a `holo.show` event and is an agent tool (risk `read`, read-back through `holo.list`). `HoloWindow` opens a dark floating card with title, summary and numbered points, drag and fade-in. Tests: `HoloF3Tests`, `VoiceUiTests` (validation, event, read-back, guide, F3 switch). Gap: the window was not viewed (WinForms); it is a flat card, not a true 3D render. |
+| F4 | PARTIAL | `control.py`: 12 views, `ui.open` / `ui.views` emit `ui.open` and open the matching cockpit panel; `sandbox.status` reports Docker Desktop, WSL, isolated browser profile and worker session honestly with warnings and never launches or manages them. App: Control section with panel list, role permission table and editor, and the sandbox report. Permission changes use `RolePermissionStore` (`permissions.json`) and `PermissionGuard`: every change is a `permission.change` action with risk `confirm`, so it needs its own approval card and is refused when no UI answers; saved overrides apply live to the role check and the prompt. `ui.open` is an agent tool with read-back through `ui.views`. Tests: `ControlF4Tests`, `VoiceUiTests`. Gap: the Control view was not viewed; the AI cannot change permissions or settings (only the user can); no Docker/WSL sandbox is created. |
 
 ### G. Connections
 
@@ -252,8 +252,8 @@ No requirement is fully BLOCKED; the Linux-only limits are listed in `BLOCKERS.m
 | Status | Count |
 | --- | --- |
 | DONE | 7 (C1, C4, C5, D1, G1, G2, G3) |
-| PARTIAL | 33 |
-| MISSING | 30 |
+| PARTIAL | 37 |
+| MISSING | 23 |
 | BLOCKED | 0 |
 
 ## 5. Findings from reading the code (not feature rows, but they affect the plan)

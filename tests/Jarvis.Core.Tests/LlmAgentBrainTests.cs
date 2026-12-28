@@ -34,7 +34,7 @@ public class LlmAgentBrainTests
     private static HashSet<string> Catalog(BridgeClient bridge, System.Text.Json.JsonElement tools)
     {
         var allowed = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var group in new[] { "browser", "desktop", "terminal", "file", "office", "ai", "web", "skills", "memory" })
+        foreach (var group in new[] { "browser", "desktop", "terminal", "file", "office", "ai", "web", "skills", "memory", "ui" })
             foreach (var item in tools.GetProperty(group).EnumerateArray())
                 allowed.Add(item.GetString()!);
         foreach (var connector in tools.GetProperty("connectors").EnumerateObject())
@@ -58,7 +58,7 @@ public class LlmAgentBrainTests
 
         var messages = LlmAgentBrain.BuildMessages(ChefContext());
         string guide = messages[0].Content;
-        var named = Regex.Matches(guide, @"\b(?:browser|desktop|memory|terminal|file|office|ai|web|skill)\.[a-z_]+|\bconnector\.[a-z_]+\.[a-z_]+")
+        var named = Regex.Matches(guide, @"\b(?:browser|desktop|memory|terminal|file|office|ai|web|skill|ui|holo)\.[a-z_]+|\bconnector\.[a-z_]+\.[a-z_]+")
             .Select(m => m.Value).Distinct().OrderBy(n => n).ToList();
 
         Assert.NotEmpty(named);
@@ -80,6 +80,8 @@ public class LlmAgentBrainTests
         Assert.Contains("skill.list", named);
         Assert.Contains("web.search", named);
         Assert.Contains("web.fetch", named);
+        Assert.Contains("ui.open", named);
+        Assert.Contains("holo.show", named);
         Assert.DoesNotContain("desktop.focus_window", named);
         Assert.DoesNotContain("connector.whatsapp.search_chat", named);
         Assert.DoesNotContain("connector.whatsapp.start_call", named);
@@ -100,6 +102,7 @@ public class LlmAgentBrainTests
         Assert.True(features.GetProperty("features").GetProperty("C3").GetBoolean());
         Assert.True(features.GetProperty("features").GetProperty("C6").GetBoolean());
         Assert.True(features.GetProperty("features").GetProperty("D4").GetBoolean());
+        Assert.True(features.GetProperty("features").GetProperty("F3").GetBoolean()); // F group built
         var info = await bridge.CallAsync("system.info");
         Assert.Equal(2, info.GetProperty("data_version").GetInt32());
         var vault = await bridge.CallAsync("vault.status");
