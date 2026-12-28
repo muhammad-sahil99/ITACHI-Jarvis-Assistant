@@ -89,6 +89,7 @@ public sealed class TaskHarness
     private readonly IdempotencyLedger? _ledger;
     private readonly IUserPromptPolicy? _prompts;
     private readonly FeatureFlags _features;
+    private readonly AsyncLocal<int> _skillDepth = new();
 
     public TaskHarness(IActionGateway gateway, IApprovalPolicy policy, LeaseManager? leases = null,
         IdempotencyLedger? ledger = null, IUserPromptPolicy? prompts = null, FeatureFlags? features = null)
@@ -123,10 +124,41 @@ public sealed class TaskHarness
         bool h5 = _features.IsEnabled("H5") && _prompts is not null;
         bool b1 = _features.IsEnabled("B1");
         bool b7 = _features.IsEnabled("B7");
+        bool e4 = _features.IsEnabled("E4");
+
+        // E2: a saved skill replays without a model. Each step goes through this
+        // same harness, so approvals, read-back and stop rules still apply.
+        if (string.Equals(action.Method.Trim(), "skill.run", StringComparison.OrdinalIgnoreCase))
+        {
+            if (!_features.IsEnabled("E2"))
+                return Blocked("skill.run", "feature_disabled", "The E2 feature switch is off. Saved skills cannot run.");
+            if (_skillDepth.Value > 0)
+                return Blocked("skill.run", "nested_skill", "A skill cannot call skill.run.");
+            return await ExecuteSkillAsync(action, agent, ct).ConfigureAwait(false);
+        }
 
         var attempts = new List<ActionAttempt>();
         var failed = new HashSet<string>(StringComparer.Ordinal);
-        var variants = MethodCatalog.Variants(action);
+        var failedMethods = new List<string>();
+        var variants = new List<ActionVariant>(MethodCatalog.Variants(action));
+        // E4: stored fixes are appended after the built-in methods, never in place of them.
+        if (e4 && _gateway is IFixKnowledge knowledge)
+        {
+            try
+            {
+                var hints = await knowledge.FindFixesAsync(action.Method.Trim().ToLowerInvariant(), action.Target, ct).ConfigureAwait(false);
+                foreach (var hint in hints ?? Array.Empty<FixRecord>())
+                {
+                    string fixMethod = (hint.FixMethod ?? "").Trim();
+                    if (fixMethod.Length == 0 || fixMethod.Equals(action.Method.Trim(), StringComparison.OrdinalIgnoreCase)) continue;
+                    if (variants.Any(v => v.Method.Equals(fixMethod, StringComparison.OrdinalIgnoreCase))) continue;
+                    string label = string.IsNullOrWhiteSpace(hint.Notes) ? "stored fix that worked after a failure before" : "stored fix: " + hint.Notes;
+                    variants.Add(new ActionVariant(fixMethod, null, label));
+                }
+            }
+            catch (OperationCanceledException) { throw; }
+            catch { /* fix hints are optional */ }
+        }
         foreach (var variant in variants)
         {
             ct.ThrowIfCancellationRequested();
@@ -237,6 +269,7 @@ public sealed class TaskHarness
                 if (!executed.Ok)
                 {
                     attempts.Add(new ActionAttempt(variant.Method, fingerprint, true, false, executed.Detail, executed.Code, VerificationState.Failed));
+                    failedMethods.Add(variant.Method);
                     if (h2) _ledger!.Record(fingerprint, variant.Method, action.Target, LedgerState.Failed, agent, executed.Detail);
                     continue; // try a genuinely different method, not this one again
                 }
@@ -252,7 +285,20 @@ public sealed class TaskHarness
                 {
                     attempts.Add(new ActionAttempt(variant.Method, fingerprint, true, true, verified.Detail, null, VerificationState.Verified));
                     if (h2) _ledger!.Record(fingerprint, variant.Method, action.Target, LedgerState.Verified, agent, verified.Detail);
-                    return new ActionOutcome { Verified = true, VerifyState = VerificationState.Verified, Method = variant.Method, Detail = string.IsNullOrWhiteSpace(verified.Detail) ? executed.Detail : verified.Detail, Evidence = verified.Data, Attempts = attempts };
+                    // E4: a verified method that fixed an earlier failure in this run becomes knowledge.
+                    if (e4 && failedMethods.Count > 0 && _gateway is IFixKnowledge fixer
+                        && !variant.Method.Equals(action.Method.Trim(), StringComparison.OrdinalIgnoreCase))
+                    {
+                        try
+                        {
+                            var fix = new FixRecord("", action.Method.Trim().ToLowerInvariant(), action.Target ?? "", "", failedMethods.Distinct(StringComparer.OrdinalIgnoreCase).ToList(),
+                                variant.Method.Trim().ToLowerInvariant(), $"Worked for {action.Target} after {string.Join(", ", failedMethods.Distinct(StringComparer.OrdinalIgnoreCase))}".Trim(), "", 1);
+                            await fixer.RecordFixAsync(fix, ct).ConfigureAwait(false);
+                        }
+                        catch (OperationCanceledException) { throw; }
+                        catch { /* recording a fix never changes the result */ }
+                    }
+                    return new ActionOutcome { Verified = true, VerifyState = VerificationState.Verified, Method = variant.Method, Detail = string.IsNullOrWhiteSpace(verified.Detail) ? executed.Detail : verified.Detail, Evidence = verified.Data, Execution = executed.Data, Attempts = attempts };
                 }
                 if (h1 && state == VerificationState.Unknown)
                 {
@@ -264,6 +310,7 @@ public sealed class TaskHarness
                     return new ActionOutcome { Verified = false, VerifyState = VerificationState.Unknown, Method = variant.Method, Detail = detail, Evidence = verified.Data, Attempts = attempts, BlockCode = "unverified" };
                 }
                 attempts.Add(new ActionAttempt(variant.Method, fingerprint, true, false, $"Executed, but read-back did not confirm it. {verified.Detail}", "unverified", VerificationState.Failed));
+                failedMethods.Add(variant.Method);
                 if (h2) _ledger!.Record(fingerprint, variant.Method, action.Target, LedgerState.Failed, agent, verified.Detail);
                 // Execution happened. If the read-back failed, do not repeat the same method; try the next variant.
             }
@@ -277,6 +324,104 @@ public sealed class TaskHarness
             ? $"No method is available for {action.Method} on {action.Target}."
             : $"{action.Target}: {attempts.Count} method(s) failed or could not be confirmed. Last: {attempts[^1].Detail}";
         return new ActionOutcome { Verified = false, VerifyState = VerificationState.Failed, Detail = summary, Attempts = attempts, BlockCode = "methods_exhausted" };
+    }
+
+    private static ActionOutcome Blocked(string method, string code, string detail) => new()
+    {
+        Verified = false, VerifyState = VerificationState.Failed, Method = method, Detail = detail, BlockCode = code,
+    };
+
+    /// <summary>E2: run each saved step through the normal ladder. No model is called.</summary>
+    private async Task<ActionOutcome> ExecuteSkillAsync(PlannedAction action, string agent, CancellationToken ct)
+    {
+        string name = ArgText(action.Args, "name") ?? (string.IsNullOrWhiteSpace(action.Target) ? "" : action.Target.Trim());
+        if (string.IsNullOrWhiteSpace(name)) return Blocked("skill.run", "bad_action", "skill.run needs args.name or a target with the skill name.");
+        if (_gateway is not ISkillSource source) return Blocked("skill.run", "skill_unavailable", "This action gateway cannot read saved skills.");
+        SkillRecord? skill;
+        try { skill = await source.GetSkillAsync(name, ct).ConfigureAwait(false); }
+        catch (OperationCanceledException) { throw; }
+        catch (BridgeException e) { return Blocked("skill.run", e.Code, e.Message); }
+        catch (Exception e) { return Blocked("skill.run", "skill_failed", "The saved skill could not be read: " + e.Message); }
+        if (skill is null) return Blocked("skill.run", "skill_not_found", $"No saved skill named '{name}' was found.");
+        if (skill.Steps.Count == 0) return Blocked("skill.run", "skill_empty", $"The saved skill '{skill.Name}' has no steps.");
+        if (skill.Steps.Count > 40) return Blocked("skill.run", "skill_too_large", $"The saved skill '{skill.Name}' has more than 40 steps.");
+
+        var attempts = new List<ActionAttempt>();
+        var stepResults = new List<object?>();
+        string? tabId = null;
+        int index = 0;
+        _skillDepth.Value++;
+        try
+        {
+            foreach (var step in skill.Steps)
+            {
+                ct.ThrowIfCancellationRequested();
+                index++;
+                string method = (step.Method ?? "").Trim().ToLowerInvariant();
+                if (method.Length == 0) return SkillStepFailed(skill, index, "(empty)", "bad_action", "The step has no method.", attempts, VerificationState.Failed);
+                if (method == "skill.run") return SkillStepFailed(skill, index, method, "nested_skill", "A skill cannot call skill.run.", attempts, VerificationState.Failed);
+                bool stepUsesTab = IsTabPlaceholder(step.Args);
+                if (stepUsesTab && string.IsNullOrWhiteSpace(tabId))
+                    return SkillStepFailed(skill, index, method, "skill_tab_missing", "This step uses $tab, but no earlier step returned a tab id.", attempts, VerificationState.Failed);
+                var stepArgs = ResolveSkillArgs(step.Args, stepUsesTab ? tabId : null);
+                var sub = new PlannedAction { Method = method, Target = step.Target ?? "", Args = stepArgs, Expect = step.Expect, Risk = "read" };
+                // The step keeps its own risk check: the stored risk and the classifier both apply.
+                var (classified, _) = RiskClassifier.ClassifyFor(method, sub.Target, sub.Args);
+                string declared = (step.Risk ?? "").Trim();
+                sub.Risk = declared.Length == 0 ? classified : RiskClassifier.Stricter(declared, classified);
+
+                var outcome = await ExecuteAsync(sub, agent, ct).ConfigureAwait(false);
+                foreach (var a in outcome.Attempts)
+                    attempts.Add(new ActionAttempt($"step {index}: {a.Method}", a.Fingerprint, a.Executed, a.Verified, a.Detail, a.Code, a.State));
+                if (!outcome.Verified)
+                {
+                    string code = outcome.BlockCode switch
+                    {
+                        "not_approved" => "skill_step_not_approved",
+                        "stopped" => "stopped",
+                        "already_failed" => "already_failed",
+                        _ => "skill_step_failed",
+                    };
+                    var state = outcome.VerifyState == VerificationState.Unknown ? VerificationState.Unknown : VerificationState.Failed;
+                    string failedMethod = string.IsNullOrWhiteSpace(outcome.Method) ? method : outcome.Method;
+                    return SkillStepFailed(skill, index, failedMethod, code, outcome.Detail, attempts, state);
+                }
+                string? stepTab = JsonText(outcome.Execution, "tab_id") ?? JsonText(outcome.Evidence, "tab_id") ?? ArgText(sub.Args, "tab_id");
+                if (!string.IsNullOrWhiteSpace(stepTab)) tabId = stepTab;
+                stepResults.Add(new Dictionary<string, object?>
+                {
+                    ["step"] = index, ["method"] = outcome.Method, ["detail"] = outcome.Detail, ["tab_id"] = tabId ?? "",
+                });
+            }
+        }
+        finally { _skillDepth.Value = Math.Max(0, _skillDepth.Value - 1); }
+
+        var evidence = JsonSerializer.SerializeToElement(new Dictionary<string, object?>
+        {
+            ["skill"] = skill.Name, ["skill_id"] = skill.Id, ["steps"] = stepResults, ["tab_id"] = tabId ?? "",
+        }, BridgeClient.Json);
+        return new ActionOutcome
+        {
+            Verified = true, VerifyState = VerificationState.Verified, Method = "skill.run",
+            Detail = $"Skill '{skill.Name}' ran {skill.Steps.Count} step(s), each verified.", Evidence = evidence, Attempts = attempts,
+        };
+    }
+
+    private static ActionOutcome SkillStepFailed(SkillRecord skill, int index, string method, string code, string detail, List<ActionAttempt> attempts, VerificationState state)
+    {
+        string text = $"Skill '{skill.Name}' stopped at step {index} of {skill.Steps.Count} ({method}): {detail}";
+        attempts.Add(new ActionAttempt("skill.run", $"skill:{skill.Name}:{index}", true, false, text, code, state));
+        return new ActionOutcome { Verified = false, VerifyState = state, Method = "skill.run", Detail = text, Attempts = attempts, BlockCode = code };
+    }
+
+    private static bool IsTabPlaceholder(Dictionary<string, object?>? args) =>
+        ArgText(args, "tab_id") is { } text && text.Trim() == "$tab";
+
+    private static Dictionary<string, object?> ResolveSkillArgs(Dictionary<string, object?>? args, string? tabId)
+    {
+        var clean = args is null ? new Dictionary<string, object?>() : new Dictionary<string, object?>(args);
+        if (IsTabPlaceholder(clean) && !string.IsNullOrWhiteSpace(tabId)) clean["tab_id"] = tabId;
+        return clean;
     }
 
     private static bool IsTwoFactorCode(string? code) => !string.IsNullOrWhiteSpace(code) && TwoFactorCodes.Contains(code.Trim());

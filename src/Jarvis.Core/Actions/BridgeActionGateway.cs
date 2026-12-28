@@ -8,7 +8,7 @@ namespace Jarvis.Core.Actions;
 /// Executes actions through the Python sidecar, plus local memory actions.
 /// Execution and verification are separate calls on purpose.
 /// </summary>
-public sealed class BridgeActionGateway : IActionGateway
+public sealed class BridgeActionGateway : IActionGateway, ISkillSource, IFixKnowledge
 {
     private readonly BridgeClient _bridge;
     private readonly MemoryStore? _memory;
@@ -39,6 +39,19 @@ public sealed class BridgeActionGateway : IActionGateway
             return await ExecuteMemoryAsync(method, args, ct).ConfigureAwait(false);
         try
         {
+            if (method == "skill.record")
+            {
+                var data = await _bridge.CallAsync("skills.record", SkillRecordArgs(args, "agent"), TimeSpan.FromSeconds(30), ct).ConfigureAwait(false);
+                bool ok = IsOk(data);
+                string saved = data.ValueKind == JsonValueKind.Object && data.TryGetProperty("skill", out var sk) && sk.ValueKind == JsonValueKind.Object && sk.TryGetProperty("name", out var nm) && nm.ValueKind == JsonValueKind.String ? nm.GetString() ?? "" : "";
+                return new ActionResult(ok, ok ? $"Saved skill '{saved}'." : "The skill was not saved.", data, ok ? null : "skill_failed");
+            }
+            if (method == "skill.list")
+            {
+                var data = await _bridge.CallAsync("skills.list", null, TimeSpan.FromSeconds(20), ct).ConfigureAwait(false);
+                int count = data.ValueKind == JsonValueKind.Object && data.TryGetProperty("skills", out var list) && list.ValueKind == JsonValueKind.Array ? list.GetArrayLength() : 0;
+                return new ActionResult(IsOk(data), $"{count} saved skill(s).", data, IsOk(data) ? null : "skill_failed");
+            }
             if (method.StartsWith("connector.", StringComparison.Ordinal))
             {
                 string[] parts = method.Split('.', 3);
@@ -69,7 +82,7 @@ public sealed class BridgeActionGateway : IActionGateway
         {
             return new ActionResult(false, e.Message, default, e.Code);
         }
-        return new ActionResult(false, $"Unknown action method '{action.Method}'. Use browser.*, desktop.*, terminal.*, file.*, office.*, connector.<id>.<action> or memory.*.", default, "unknown_method");
+        return new ActionResult(false, $"Unknown action method '{action.Method}'. Use browser.*, desktop.*, terminal.*, file.*, office.*, connector.<id>.<action>, memory.* or skill.*.", default, "unknown_method");
     }
 
     public async Task<VerificationResult> VerifyAsync(PlannedAction action, ActionResult execution, CancellationToken ct = default)
@@ -80,6 +93,29 @@ public sealed class BridgeActionGateway : IActionGateway
             return await VerifyMemoryAsync(method, args, execution, ct).ConfigureAwait(false);
         try
         {
+            if (method == "skill.record")
+            {
+                string name = args.TryGetValue("name", out var n) && n is not null ? n.ToString() ?? "" : "";
+                if (string.IsNullOrWhiteSpace(name)) return VerificationResult.FailedResult("The skill has no name to read back.");
+                try
+                {
+                    var data = await _bridge.CallAsync("skills.get", new Dictionary<string, object?> { ["name"] = name }, TimeSpan.FromSeconds(20), ct).ConfigureAwait(false);
+                    var skill = ParseSkill(data);
+                    var wanted = SkillStepsArg(args);
+                    bool ok = skill is not null && skill.Steps.Count == wanted.Count
+                        && skill.Steps.Select((s, i) => s.Method.Equals(wanted[i].Method, StringComparison.OrdinalIgnoreCase)).All(match => match);
+                    return new VerificationResult(ok, ok ? "The skill was read back with the saved steps." : "The skill was not found on read-back or its steps differ.", data);
+                }
+                catch (BridgeException e) when (e.Code == "not_found")
+                {
+                    return VerificationResult.FailedResult("The skill was not found on read-back.");
+                }
+            }
+            if (method == "skill.list")
+            {
+                bool ok = execution.Ok && execution.Data.ValueKind == JsonValueKind.Object && execution.Data.TryGetProperty("skills", out var skills) && skills.ValueKind == JsonValueKind.Array;
+                return new VerificationResult(ok, ok ? "The skills list was read back from the store." : "No skills list was returned.", execution.Data);
+            }
             if (method.StartsWith("connector.", StringComparison.Ordinal))
             {
                 string[] parts = method.Split('.', 3);
@@ -232,5 +268,137 @@ public sealed class BridgeActionGateway : IActionGateway
             return new VerificationResult(ok, ok ? "Memory is gone on read-back." : "Memory still exists on read-back.");
         }
         return new VerificationResult(false, "No read-back for this memory action.");
+    }
+
+    // ---------- E2/E3 skills ----------
+    private static string Str(JsonElement obj, string key) =>
+        obj.ValueKind == JsonValueKind.Object && obj.TryGetProperty(key, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString() ?? "" : "";
+
+    private static Dictionary<string, object?>? SubObject(JsonElement parent, string key) =>
+        parent.ValueKind == JsonValueKind.Object && parent.TryGetProperty(key, out var v) && v.ValueKind == JsonValueKind.Object
+            ? JsonSerializer.Deserialize<Dictionary<string, object?>>(v.GetRawText(), BridgeClient.Json) : null;
+
+    private static List<SkillStep> SkillStepsArg(Dictionary<string, object?> args)
+    {
+        var list = new List<SkillStep>();
+        if (!args.TryGetValue("steps", out var raw) || raw is null) return list;
+        try
+        {
+            var el = raw is JsonElement je ? je : JsonSerializer.SerializeToElement(raw, BridgeClient.Json);
+            if (el.ValueKind != JsonValueKind.Array) return list;
+            foreach (var st in el.EnumerateArray())
+            {
+                if (st.ValueKind != JsonValueKind.Object) continue;
+                list.Add(new SkillStep(Str(st, "method"), Str(st, "target"), SubObject(st, "args"), SubObject(st, "expect"), Str(st, "risk")));
+            }
+        }
+        catch (JsonException) { }
+        return list;
+    }
+
+    private static Dictionary<string, object?> SkillRecordArgs(Dictionary<string, object?> args, string source)
+    {
+        var payload = new Dictionary<string, object?>
+        {
+            ["name"] = args.TryGetValue("name", out var n) && n is not null ? n.ToString() : "",
+            ["steps"] = args.TryGetValue("steps", out var s) ? s : new List<object?>(),
+            ["overwrite"] = args.TryGetValue("overwrite", out var o) && o is not null && o.ToString()!.Equals("true", StringComparison.OrdinalIgnoreCase),
+            ["source"] = source,
+        };
+        if (args.TryGetValue("site", out var site) && site is not null) payload["site"] = site.ToString();
+        if (args.TryGetValue("goal", out var goal) && goal is not null) payload["goal"] = goal.ToString();
+        return payload;
+    }
+
+    private static SkillRecord? ParseSkillObject(JsonElement s)
+    {
+        if (s.ValueKind != JsonValueKind.Object) return null;
+        var steps = new List<SkillStep>();
+        if (s.TryGetProperty("steps", out var arr) && arr.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var st in arr.EnumerateArray())
+            {
+                if (st.ValueKind != JsonValueKind.Object) continue;
+                steps.Add(new SkillStep(Str(st, "method"), Str(st, "target"), SubObject(st, "args"), SubObject(st, "expect"), Str(st, "risk")));
+            }
+        }
+        return new SkillRecord(Str(s, "id"), Str(s, "name"), Str(s, "site"), Str(s, "goal"), Str(s, "source"), steps);
+    }
+
+    public static SkillRecord? ParseSkill(JsonElement data)
+    {
+        if (data.ValueKind != JsonValueKind.Object || !data.TryGetProperty("skill", out var s)) return null;
+        return ParseSkillObject(s);
+    }
+
+    public async Task<SkillRecord?> GetSkillAsync(string nameOrId, CancellationToken ct = default)
+    {
+        try
+        {
+            var data = await _bridge.CallAsync("skills.get", new Dictionary<string, object?> { ["name"] = nameOrId }, TimeSpan.FromSeconds(30), ct).ConfigureAwait(false);
+            return ParseSkill(data);
+        }
+        catch (BridgeException e) when (e.Code == "not_found") { return null; }
+    }
+
+    public async Task<IReadOnlyList<SkillRecord>> ListSkillsAsync(CancellationToken ct = default)
+    {
+        var data = await _bridge.CallAsync("skills.list", null, TimeSpan.FromSeconds(20), ct).ConfigureAwait(false);
+        var list = new List<SkillRecord>();
+        if (data.ValueKind == JsonValueKind.Object && data.TryGetProperty("skills", out var skills) && skills.ValueKind == JsonValueKind.Array)
+            foreach (var item in skills.EnumerateArray())
+                if (ParseSkillObject(item) is { } skill) list.Add(skill);
+        return list;
+    }
+
+    public async Task<ActionResult> RecordSkillAsync(SkillRecord skill, CancellationToken ct = default)
+    {
+        try
+        {
+            var steps = skill.Steps.Select(st => new Dictionary<string, object?>
+            {
+                ["method"] = st.Method, ["target"] = st.Target ?? "", ["args"] = st.Args ?? new Dictionary<string, object?>(),
+                ["expect"] = st.Expect ?? new Dictionary<string, object?>(), ["risk"] = st.Risk ?? "",
+            }).ToList();
+            var payload = new Dictionary<string, object?>
+            {
+                ["name"] = skill.Name, ["steps"] = steps, ["site"] = skill.Site ?? "", ["goal"] = skill.Goal ?? "",
+                ["source"] = string.IsNullOrWhiteSpace(skill.Source) ? "agent" : skill.Source, ["overwrite"] = false,
+            };
+            var data = await _bridge.CallAsync("skills.record", payload, TimeSpan.FromSeconds(30), ct).ConfigureAwait(false);
+            bool ok = IsOk(data);
+            return new ActionResult(ok, ok ? $"Saved skill '{skill.Name}'." : "The skill was not saved.", data, ok ? null : "skill_failed");
+        }
+        catch (BridgeException e) { return new ActionResult(false, e.Message, default, e.Code); }
+    }
+
+    // ---------- E4 fix knowledge ----------
+    public async Task<IReadOnlyList<FixRecord>> FindFixesAsync(string method, string? target, CancellationToken ct = default)
+    {
+        var args = new Dictionary<string, object?> { ["method"] = method };
+        if (!string.IsNullOrWhiteSpace(target)) args["target"] = target;
+        var data = await _bridge.CallAsync("fixes.find", args, TimeSpan.FromSeconds(20), ct).ConfigureAwait(false);
+        var list = new List<FixRecord>();
+        if (data.ValueKind != JsonValueKind.Object || !data.TryGetProperty("fixes", out var fixes) || fixes.ValueKind != JsonValueKind.Array) return list;
+        foreach (var f in fixes.EnumerateArray())
+        {
+            if (f.ValueKind != JsonValueKind.Object) continue;
+            var failed = new List<string>();
+            if (f.TryGetProperty("failed_methods", out var fm) && fm.ValueKind == JsonValueKind.Array)
+                foreach (var item in fm.EnumerateArray()) if (item.ValueKind == JsonValueKind.String) failed.Add(item.GetString() ?? "");
+            int count = f.TryGetProperty("success_count", out var sc) && sc.TryGetInt32(out var n) ? n : 1;
+            list.Add(new FixRecord(Str(f, "id"), Str(f, "method"), Str(f, "target"), Str(f, "target_key"), failed, Str(f, "fix_method"), Str(f, "notes"), Str(f, "details"), count));
+        }
+        return list;
+    }
+
+    public async Task RecordFixAsync(FixRecord fix, CancellationToken ct = default)
+    {
+        var payload = new Dictionary<string, object?>
+        {
+            ["method"] = fix.Method, ["target"] = fix.Target ?? "", ["failed_methods"] = fix.FailedMethods ?? new List<string>(),
+            ["fix_method"] = fix.FixMethod, ["notes"] = fix.Notes ?? "", ["details"] = fix.Details ?? "",
+        };
+        await _bridge.CallAsync("fixes.record", payload, TimeSpan.FromSeconds(20), ct).ConfigureAwait(false);
     }
 }

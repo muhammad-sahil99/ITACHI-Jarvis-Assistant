@@ -30,6 +30,8 @@ public sealed class MainForm : Form
     private readonly TeamsView _teamsView;
     private readonly UsageView _usageView;
     private readonly TerminalView _terminalView;
+    private readonly MemoriesView _memoriesView;
+    private readonly SkillsView _skillsView;
     private readonly ActivityView _activity;
     private readonly GlowButton _stopAllButton;
     private bool _stopped;
@@ -130,7 +132,7 @@ public sealed class MainForm : Form
         railCard.Controls.Add(railTitle);
         var sections = new (string Name, string Glyph)[]
         {
-            ("Chat", "◆"), ("Agents", "●"), ("Teams", "◌"), ("Terminal", ">_"), ("Connectors", "⇄"), ("Models", "◇"), ("Usage", "▦"), ("Activity", "≡"),
+            ("Chat", "◆"), ("Agents", "●"), ("Teams", "◌"), ("Terminal", ">_"), ("Memory", "◈"), ("Skills", "⚙"), ("Connectors", "⇄"), ("Models", "◇"), ("Usage", "▦"), ("Activity", "≡"),
         };
         int y = 32;
         foreach (var (name, glyph) in sections)
@@ -233,9 +235,11 @@ public sealed class MainForm : Form
         var modelsView = new ModelsView(_runtime, _activity.Add);
         _usageView = new UsageView(_runtime, SetStatus);
         _terminalView = new TerminalView(_runtime, text => _activity.Add("terminal", text), SetStatus);
+        _memoriesView = new MemoriesView(_runtime, text => _activity.Add("memory", text), SetStatus);
+        _skillsView = new SkillsView(_runtime, text => _activity.Add("skills", text), SetStatus);
         foreach (var (name, view) in new (string, Control)[]
         {
-            ("Chat", _chat), ("Agents", _agentsView), ("Teams", _teamsView), ("Terminal", _terminalView),
+            ("Chat", _chat), ("Agents", _agentsView), ("Teams", _teamsView), ("Terminal", _terminalView), ("Memory", _memoriesView), ("Skills", _skillsView),
             ("Connectors", connectorsView), ("Models", modelsView), ("Usage", _usageView), ("Activity", _activity),
         })
         {
@@ -343,6 +347,8 @@ public sealed class MainForm : Form
         else if (section == "Teams") _teamsView.RefreshData(true);
         else if (section == "Usage") _ = _usageView.RefreshAsync();
         else if (section == "Terminal") _ = _terminalView.RefreshAsync();
+        else if (section == "Memory") _ = _memoriesView.RefreshAsync();
+        else if (section == "Skills") _ = _skillsView.RefreshAsync();
         else if (section == "Chat") RefreshAgents(true);
     }
 

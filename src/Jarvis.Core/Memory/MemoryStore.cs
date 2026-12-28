@@ -8,6 +8,9 @@ namespace Jarvis.Core.Memory;
 
 public sealed record ShortTermEntry(long Id, string Session, string Scope, string Agent, string Role, string Content, DateTimeOffset CreatedAt);
 
+/// <summary>E1: one thing that happened (a result, a task, a fix). Separate from long-term facts.</summary>
+public sealed record EpisodicEntry(long Id, string Scope, string Agent, string Kind, string Title, string Content, string Tags, DateTimeOffset CreatedAt);
+
 public sealed class MemoryEntry
 {
     public long Id { get; set; }
@@ -139,6 +142,11 @@ public sealed class MemoryStore
                         created_at TEXT NOT NULL, updated_at TEXT NOT NULL, access_count INTEGER NOT NULL DEFAULT 0,
                         UNIQUE(namespace, key));
                     CREATE INDEX IF NOT EXISTS ix_long_updated ON long_term(updated_at);
+                    CREATE TABLE IF NOT EXISTS episodic (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        scope TEXT NOT NULL, agent TEXT NOT NULL, kind TEXT NOT NULL, title TEXT NOT NULL,
+                        content TEXT NOT NULL, tags TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL);
+                    CREATE INDEX IF NOT EXISTS ix_episodic_scope ON episodic(scope, id);
                     """;
                 cmd.ExecuteNonQuery();
             }
@@ -335,6 +343,109 @@ public sealed class MemoryStore
         }
         return results.OrderByDescending(e => e.Score).ThenByDescending(e => e.UpdatedAt).Take(limit).ToList();
     }
+
+    /// <summary>E1: every saved long-term fact, newest first, for the Memory view.</summary>
+    public async Task<IReadOnlyList<MemoryEntry>> ListAsync(string? ns = null, int limit = 200, CancellationToken ct = default)
+    {
+        limit = Math.Clamp(limit, 1, 500);
+        var rows = new List<MemoryEntry>();
+        await using var connection = Open();
+        await using var cmd = connection.CreateCommand();
+        string filter = string.IsNullOrWhiteSpace(ns) ? "" : "WHERE namespace=$ns ";
+        cmd.CommandText = $"SELECT id, namespace, key, content, tags, importance, source, updated_at FROM long_term {filter}ORDER BY updated_at DESC, id DESC LIMIT $limit";
+        if (filter.Length > 0) cmd.Parameters.AddWithValue("$ns", ns!.Trim());
+        cmd.Parameters.AddWithValue("$limit", limit);
+        await using var reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+        while (await reader.ReadAsync(ct).ConfigureAwait(false)) rows.Add(ReadEntry(reader));
+        return rows;
+    }
+
+    // ---------- E1 episodic ----------
+    public async Task<long> AddEpisodeAsync(string scope, string agent, string kind, string title, string content, string tags = "", CancellationToken ct = default)
+    {
+        scope = RequireNamespace(scope);
+        agent = string.IsNullOrWhiteSpace(agent) ? "JARVIS" : agent.Trim();
+        kind = string.IsNullOrWhiteSpace(kind) ? "event" : kind.Trim().ToLowerInvariant();
+        title = SecretRedactor.Redact((title ?? "").Trim());
+        content = SecretRedactor.Redact((content ?? "").Trim());
+        if (title.Length == 0) title = kind;
+        if (title.Length > 200) title = title[..200];
+        if (content.Length == 0) throw new ArgumentException("Episode content is required.", nameof(content));
+        if (content.Length > 4000) content = content[..4000];
+        tags = (tags ?? "").Trim();
+        await using var connection = Open();
+        await using var cmd = connection.CreateCommand();
+        cmd.CommandText = "INSERT INTO episodic(scope, agent, kind, title, content, tags, created_at) VALUES ($scope,$agent,$kind,$title,$content,$tags,$at); SELECT last_insert_rowid();";
+        cmd.Parameters.AddWithValue("$scope", scope);
+        cmd.Parameters.AddWithValue("$agent", agent);
+        cmd.Parameters.AddWithValue("$kind", kind);
+        cmd.Parameters.AddWithValue("$title", title);
+        cmd.Parameters.AddWithValue("$content", content);
+        cmd.Parameters.AddWithValue("$tags", tags);
+        cmd.Parameters.AddWithValue("$at", DateTimeOffset.UtcNow.ToString("o", CultureInfo.InvariantCulture));
+        return Convert.ToInt64(await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false), CultureInfo.InvariantCulture);
+    }
+
+    public async Task<IReadOnlyList<EpisodicEntry>> ListEpisodesAsync(string? scope = null, int limit = 50, CancellationToken ct = default)
+    {
+        limit = Math.Clamp(limit, 1, 500);
+        var rows = new List<EpisodicEntry>();
+        await using var connection = Open();
+        await using var cmd = connection.CreateCommand();
+        string filter = string.IsNullOrWhiteSpace(scope) ? "" : "WHERE scope=$scope ";
+        cmd.CommandText = $"SELECT id, scope, agent, kind, title, content, tags, created_at FROM episodic {filter}ORDER BY id DESC LIMIT $limit";
+        if (filter.Length > 0) cmd.Parameters.AddWithValue("$scope", scope!.Trim());
+        cmd.Parameters.AddWithValue("$limit", limit);
+        await using var reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false);
+        while (await reader.ReadAsync(ct).ConfigureAwait(false)) rows.Add(ReadEpisode(reader));
+        return rows;
+    }
+
+    public async Task<bool> DeleteEpisodeAsync(long id, CancellationToken ct = default)
+    {
+        await using var connection = Open();
+        await using var cmd = connection.CreateCommand();
+        cmd.CommandText = "DELETE FROM episodic WHERE id=$id; SELECT changes();";
+        cmd.Parameters.AddWithValue("$id", id);
+        return Convert.ToInt32(await cmd.ExecuteScalarAsync(ct).ConfigureAwait(false), CultureInfo.InvariantCulture) > 0;
+    }
+
+    /// <summary>E1: past events that relate to the current work, ranked by word overlap, meaning and recency.</summary>
+    public async Task<IReadOnlyList<EpisodicEntry>> RecallEpisodesAsync(string query, IEnumerable<string>? scopes = null, int limit = 4, CancellationToken ct = default)
+    {
+        limit = Math.Clamp(limit, 1, 20);
+        query ??= "";
+        var scopeList = (scopes ?? Array.Empty<string>()).Where(s => !string.IsNullOrWhiteSpace(s)).Select(s => s.Trim()).Distinct().Take(24).ToList();
+        var candidates = new List<EpisodicEntry>();
+        await using var connection = Open();
+        await using var cmd = connection.CreateCommand();
+        string filter = scopeList.Count == 0 ? "" : $"WHERE scope IN ({string.Join(",", scopeList.Select((_, i) => "$s" + i))}) ";
+        cmd.CommandText = $"SELECT id, scope, agent, kind, title, content, tags, created_at FROM episodic {filter}ORDER BY id DESC LIMIT 300";
+        for (int i = 0; i < scopeList.Count; i++) cmd.Parameters.AddWithValue("$s" + i, scopeList[i]);
+        await using (var reader = await cmd.ExecuteReaderAsync(ct).ConfigureAwait(false))
+        {
+            while (await reader.ReadAsync(ct).ConfigureAwait(false)) candidates.Add(ReadEpisode(reader));
+        }
+        if (candidates.Count == 0) return Array.Empty<EpisodicEntry>();
+        float[] queryVector = TextEmbedding.Embed(query);
+        var tokens = Regex.Matches(query.ToLowerInvariant(), @"[\p{L}\p{N}]+").Select(m => m.Value).Where(t => t.Length >= 3).Distinct().Take(12).ToList();
+        var now = DateTimeOffset.UtcNow;
+        var scored = new List<(EpisodicEntry Entry, double Score)>();
+        foreach (var entry in candidates)
+        {
+            string haystack = (entry.Title + " " + entry.Content + " " + entry.Tags).ToLowerInvariant();
+            double overlap = tokens.Count == 0 ? 0 : (double)tokens.Count(t => haystack.Contains(t, StringComparison.Ordinal)) / tokens.Count;
+            double similarity = Math.Max(0, TextEmbedding.Cosine(queryVector, TextEmbedding.Embed(entry.Title + " " + entry.Content)));
+            double recency = Math.Exp(-Math.Max(0, (now - entry.CreatedAt).TotalDays) / 30.0);
+            double score = overlap * 0.5 + similarity * 0.35 + recency * 0.15;
+            if (overlap > 0 || similarity >= 0.25) scored.Add((entry, score));
+        }
+        return scored.OrderByDescending(s => s.Score).ThenByDescending(s => s.Entry.CreatedAt).Take(limit).Select(s => s.Entry).ToList();
+    }
+
+    private static EpisodicEntry ReadEpisode(SqliteDataReader r) => new(
+        r.GetInt64(0), r.GetString(1), r.GetString(2), r.GetString(3), r.GetString(4), r.GetString(5), r.GetString(6),
+        DateTimeOffset.Parse(r.GetString(7), CultureInfo.InvariantCulture));
 
     private static MemoryEntry ReadEntry(SqliteDataReader r) => new()
     {

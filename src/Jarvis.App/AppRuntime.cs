@@ -122,6 +122,17 @@ public sealed class AppRuntime : IAsyncDisposable
         catch { return false; }
     }
 
+    /// <summary>E2: replay a saved skill through the harness, without a model. User-started from the Skills panel.</summary>
+    public Task<ActionOutcome> RunSkillAsync(string name, CancellationToken ct = default)
+    {
+        var action = new PlannedAction
+        {
+            Method = "skill.run", Target = name, Risk = "read",
+            Args = new Dictionary<string, object?> { ["name"] = name },
+        };
+        return Harness.ExecuteAsync(action, "User", ct);
+    }
+
     public async ValueTask DisposeAsync()
     {
         try { await Agents.DisposeAsync().ConfigureAwait(false); } catch { }

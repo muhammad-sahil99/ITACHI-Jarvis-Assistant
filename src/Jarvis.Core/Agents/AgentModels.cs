@@ -117,7 +117,7 @@ public sealed class AgentDecision
 
 public sealed record AgentSnapshot(string Name, string Role, string? TeamId, bool IsLeader, string State, bool IsBusy, string CurrentWork, string LastVerifiedResult, string WaitingOn, int FailedAttempts, string? Leader, DateTimeOffset UpdatedAt);
 
-public sealed record AgentTurnContext(AgentProfile Profile, string? TeamId, string? Leader, string? Goal, bool IsTeamLeader, IReadOnlyList<AgentMessage> Inbox, IReadOnlyList<MemoryEntry> Memories, IReadOnlyList<ShortTermEntry> RecentConversation, IReadOnlyList<string> Teammates);
+public sealed record AgentTurnContext(AgentProfile Profile, string? TeamId, string? Leader, string? Goal, bool IsTeamLeader, IReadOnlyList<AgentMessage> Inbox, IReadOnlyList<MemoryEntry> Memories, IReadOnlyList<ShortTermEntry> RecentConversation, IReadOnlyList<string> Teammates, IReadOnlyList<EpisodicEntry>? Episodes = null);
 
 public interface IAgentBrain
 {

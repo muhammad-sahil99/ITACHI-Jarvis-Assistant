@@ -24,11 +24,12 @@ class FeatureStoreTests(unittest.TestCase):
 
     def test_defaults_match_the_audit(self):
         self.assertEqual(len(DEFAULT_FEATURES), 67)
-        self.assertEqual(sum(1 for v in DEFAULT_FEATURES.values() if v), 43)  # 4 DONE + 39 PARTIAL (A and B groups built)
-        self.assertEqual(sum(1 for v in DEFAULT_FEATURES.values() if not v), 24)  # MISSING
+        self.assertEqual(sum(1 for v in DEFAULT_FEATURES.values() if v), 48)  # A, B, E and H groups built
+        self.assertEqual(sum(1 for v in DEFAULT_FEATURES.values() if not v), 19)  # not built yet
         self.assertTrue(DEFAULT_FEATURES["C1"])
         self.assertTrue(DEFAULT_FEATURES["A4"])
-        self.assertFalse(DEFAULT_FEATURES["E2"])
+        self.assertTrue(DEFAULT_FEATURES["E2"])
+        self.assertFalse(DEFAULT_FEATURES["F3"])
         self.assertEqual(self.store.load(), DEFAULT_FEATURES)
         self.assertFalse(self.store.path.exists())  # reading does not create the file
 
@@ -40,7 +41,7 @@ class FeatureStoreTests(unittest.TestCase):
         saved = json.loads(self.store.path.read_text(encoding="utf-8"))
         self.assertEqual(saved["version"], 1)
         self.assertTrue(saved["features"]["A4"])
-        self.assertFalse(saved["features"]["E2"])  # other switches keep their defaults
+        self.assertFalse(saved["features"]["F3"])  # other switches keep their defaults
         if os.name == "posix":
             self.assertEqual(stat.S_IMODE(self.store.path.stat().st_mode), 0o600)
         self.store.set("A4", False)
@@ -190,10 +191,11 @@ class SidecarFoundationRouteTests(unittest.TestCase):
         self.assertEqual(out["version"], 1)
         self.assertEqual(len(out["features"]), 67)
         self.assertTrue(out["features"]["A4"])
-        self.assertFalse(out["features"]["E2"])
-        out = self.disp.dispatch("features.set", {"feature_id": "E2", "enabled": True})
         self.assertTrue(out["features"]["E2"])
-        self.assertTrue(FeatureStore(self.home).is_enabled("E2"))
+        self.assertFalse(out["features"]["F3"])
+        out = self.disp.dispatch("features.set", {"feature_id": "F3", "enabled": True})
+        self.assertTrue(out["features"]["F3"])
+        self.assertTrue(FeatureStore(self.home).is_enabled("F3"))
         with self.assertRaises(Exception) as bad_id:
             self.disp.dispatch("features.set", {"feature_id": "nope", "enabled": True})
         self.assertEqual(getattr(bad_id.exception, "code", ""), "bad_request")
@@ -220,6 +222,7 @@ class SidecarFoundationRouteTests(unittest.TestCase):
         self.assertEqual(set(tools["file"]), {"file.read", "file.write", "file.edit", "file.copy", "file.move", "file.rename", "file.delete", "file.list", "file.search"})
         self.assertEqual(set(tools["office"]), {"office.word", "office.excel", "office.powerpoint", "office.outlook", "office.access"})
         self.assertEqual(tools["ai"], ["ai.vision"])
+        self.assertEqual(tools["skills"], ["skill.run", "skill.record", "skill.list"])
         whatsapp = set(tools["connectors"]["whatsapp"])
         self.assertEqual(whatsapp, {f"connector.whatsapp.{a}" for a in ("open_chat", "read_chat", "send_message", "make_voice_call", "answer_call", "decline_call", "hang_up")})
         notion = set(tools["connectors"]["notion"])

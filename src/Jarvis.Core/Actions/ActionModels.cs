@@ -43,6 +43,8 @@ public sealed class ActionOutcome
     public string Method { get; init; } = "";
     public string Detail { get; init; } = "";
     public JsonElement Evidence { get; init; }
+    /// <summary>Raw result of the method that completed (for example the new tab_id).</summary>
+    public JsonElement Execution { get; init; }
     public List<ActionAttempt> Attempts { get; init; } = new();
     public string? BlockCode { get; init; }
     public string Summary => Verified ? $"{Method}: {Detail}" : Detail;
@@ -63,4 +65,27 @@ public interface IActionGateway
     /// <summary>H5: submit a one-time code the user gave directly. Not an action the model can plan.</summary>
     Task<ActionResult> SubmitTwoFactorAsync(string? profile, string? tabId, string code, CancellationToken ct = default)
         => Task.FromResult(new ActionResult(false, "This action gateway cannot submit a one-time code.", default, "two_factor_unsupported"));
+}
+
+// ---------- E2/E3 saved skills ----------
+public sealed record SkillStep(string Method, string Target, Dictionary<string, object?>? Args, Dictionary<string, object?>? Expect, string Risk = "");
+
+public sealed record SkillRecord(string Id, string Name, string Site, string Goal, string Source, IReadOnlyList<SkillStep> Steps);
+
+/// <summary>E2: reads saved skills so the harness can replay them without a model.</summary>
+public interface ISkillSource
+{
+    Task<SkillRecord?> GetSkillAsync(string nameOrId, CancellationToken ct = default);
+    Task<IReadOnlyList<SkillRecord>> ListSkillsAsync(CancellationToken ct = default) => Task.FromResult<IReadOnlyList<SkillRecord>>(Array.Empty<SkillRecord>());
+    Task<ActionResult> RecordSkillAsync(SkillRecord skill, CancellationToken ct = default) => Task.FromResult(new ActionResult(false, "This gateway cannot record skills.", default, "skill_read_only"));
+}
+
+// ---------- E4 fix knowledge ----------
+public sealed record FixRecord(string Id, string Method, string Target, string TargetKey, IReadOnlyList<string> FailedMethods, string FixMethod, string Notes, string Details, int SuccessCount);
+
+/// <summary>E4: stored failures and the method that fixed them.</summary>
+public interface IFixKnowledge
+{
+    Task<IReadOnlyList<FixRecord>> FindFixesAsync(string method, string? target, CancellationToken ct = default);
+    Task RecordFixAsync(FixRecord fix, CancellationToken ct = default);
 }

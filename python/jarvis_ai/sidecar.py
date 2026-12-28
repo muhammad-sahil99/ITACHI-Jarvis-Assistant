@@ -21,8 +21,18 @@ from .connectors.base import ConnectorError, ConnectorStatus
 from .connectors.catalog import ConnectorRegistry
 from .connectors.secrets import SecretStoreError
 from .features import FeatureError, FeatureStore
+from .fixes_store import FixError, delete_fix, find_fixes, load_fixes, record_fix
+from .local_api import LocalApiError, LocalApiServer
+from .mcp import McpError, McpManager
 from .migrations import DATA_VERSION, MigrationError, run_migrations
+from .plugins import (
+    PluginActionError, create_plugin, get_plugin, install_plugin, list_plugins, rollback_plugin,
+    run_plugin, sdk_docs, test_plugin,
+)
 from .providers import ProviderError, ProviderService
+from .skills_store import (
+    SkillError, delete_skill, get_skill, load_skills, record_skill, validate_name, validate_site,
+)
 from .vault import Vault, VaultError, encrypt_existing_secrets
 from .voice import VoiceError, VoiceService
 
@@ -65,7 +75,11 @@ class Dispatcher:
             api_lookup=lambda host, hint: self._api_lookup(host, hint),
             skill_lookup=lambda host, name: self._skill_lookup(host, name),
             vision_lookup=self._vision_available,
+            action_hook=self._on_automation_action,
         )
+        self._capture: dict[str, Any] | None = None
+        self.mcp = McpManager(self.home)
+        self._api: LocalApiServer | None = None
         self.voice = VoiceService(openai_key, self.home, transport=transport)
         self.connectors = ConnectorRegistry(
             self.automation, self.voice, self.home, emit=self.emit, transport=transport,
@@ -101,6 +115,19 @@ class Dispatcher:
             "tools.list": self.tools_list,
             "migrations.status": lambda p: {"state": self.migration_state, "error": self.migration_error},
             "system.shutdown": self.shutdown,
+            # E2 skills, E3 capture, E4 fixes, E5 plugins, E6 MCP and local API.
+            "skills.list": self.skills_list, "skills.get": self.skills_get, "skills.record": self.skills_record,
+            "skills.delete": self.skills_delete,
+            "skills.capture_start": self.skills_capture_start, "skills.capture_stop": self.skills_capture_stop,
+            "skills.capture_status": self.skills_capture_status,
+            "fixes.list": self.fixes_list, "fixes.find": self.fixes_find, "fixes.record": self.fixes_record,
+            "fixes.delete": self.fixes_delete,
+            "plugins.list": self.plugins_list, "plugins.get": self.plugins_get, "plugins.create": self.plugins_create,
+            "plugins.test": self.plugins_test, "plugins.install": self.plugins_install, "plugins.rollback": self.plugins_rollback,
+            "plugins.run": self.plugins_run, "plugins.sdk": self.plugins_sdk,
+            "mcp.servers": self.mcp_servers, "mcp.configure": self.mcp_configure, "mcp.tools": self.mcp_tools,
+            "mcp.call": self.mcp_call, "mcp.disconnect": self.mcp_disconnect,
+            "api.start": self.api_start, "api.stop": self.api_stop, "api.status": self.api_status,
         }
 
     @staticmethod
@@ -125,6 +152,8 @@ class Dispatcher:
         except ConnectorError as exc:
             raise BridgeError(exc.code, exc.message, {"state": exc.state or "", "requires_user": bool(exc.requires_user)}) from exc
         except ActionError as exc:
+            raise BridgeError(exc.code, exc.message) from exc
+        except (SkillError, FixError, PluginActionError, McpError, LocalApiError) as exc:
             raise BridgeError(exc.code, exc.message) from exc
         except VoiceError as exc:
             raise BridgeError(exc.code, exc.message) from exc
@@ -282,6 +311,337 @@ class Dispatcher:
             "latency_ms": response.get("latency_ms"), "image_mime": mime, "image_bytes": len(raw),
         }
 
+    # ---------- E2/E3 skills and capture ----------
+    def _require(self, feature_id: str, label: str) -> None:
+        if not self._features().is_enabled(feature_id):
+            raise BridgeError("feature_disabled", f"The {feature_id} feature switch is off ({label}).")
+
+    @staticmethod
+    def _skill_summary(item: dict[str, Any]) -> dict[str, Any]:
+        steps = item.get("steps")
+        return {
+            "id": str(item.get("id") or ""), "name": str(item.get("name") or ""),
+            "site": str(item.get("site") or ""), "goal": str(item.get("goal") or ""),
+            "source": str(item.get("source") or "manual"), "steps": len(steps) if isinstance(steps, list) else 0,
+            "created_at": str(item.get("created_at") or ""), "updated_at": str(item.get("updated_at") or ""),
+        }
+
+    def _known_skill_method(self, method: str) -> bool:
+        """A skill may name only actions the sidecar can run now, never skill.run."""
+        features = self._features()
+        prefix, _, rest = str(method or "").partition(".")
+        if not rest:
+            return False
+        if prefix == "browser":
+            if rest not in BROWSER_OPS:
+                return False
+            feature = OP_FEATURES.get(rest)
+            return not feature or features.is_enabled(feature)
+        if prefix == "desktop":
+            if rest not in DESKTOP_OPS:
+                return False
+            feature = DESKTOP_OP_FEATURES.get(rest)
+            return not feature or features.is_enabled(feature)
+        if prefix == "terminal":
+            return rest in TERMINAL_OPS and features.is_enabled("A4")
+        if prefix == "file":
+            return rest in FILE_OPS and features.is_enabled(FILE_OP_FEATURES.get(rest, "A5"))
+        if prefix == "office":
+            return rest in OFFICE_APPS and features.is_enabled("A7")
+        if prefix == "connector":
+            cid, _, action = rest.rpartition(".")
+            return bool(cid and action) and action in self.connectors.actions().get(cid, [])
+        if prefix == "ai":
+            return rest == "vision" and features.is_enabled("A2")
+        if prefix == "memory":
+            return rest in ("remember", "forget")
+        return False
+
+    def skills_list(self, _p: dict[str, Any]) -> dict[str, Any]:
+        self._require("E2", "saved skills")
+        items = [self._skill_summary(s) for s in load_skills(self.home)]
+        return {"ok": True, "method": "skills.list", "skills": items, "count": len(items)}
+
+    def skills_get(self, p: dict[str, Any]) -> dict[str, Any]:
+        self._require("E2", "saved skills")
+        item = get_skill(self.home, self._str(p, "name"))
+        if item is None:
+            raise BridgeError("not_found", f"No skill named '{p.get('name')}' was found.")
+        return {"ok": True, "method": "skills.get", "skill": item}
+
+    def skills_record(self, p: dict[str, Any]) -> dict[str, Any]:
+        self._require("E2", "saved skills")
+        source = str(p.get("source") or "manual")
+        if source not in ("manual", "agent", "capture"):
+            source = "manual"
+        item = record_skill(
+            self.home, p.get("name"), p.get("steps"), site=p.get("site"), goal=p.get("goal"),
+            source=source, overwrite=bool(p.get("overwrite", False)), validate_method=self._known_skill_method,
+        )
+        return {"ok": True, "method": "skills.record", "skill": item}
+
+    def skills_delete(self, p: dict[str, Any]) -> dict[str, Any]:
+        self._require("E2", "saved skills")
+        removed = delete_skill(self.home, self._str(p, "name"))
+        if removed is None:
+            raise BridgeError("not_found", f"No skill named '{p.get('name')}' was found.")
+        return {"ok": True, "method": "skills.delete", "deleted": self._skill_summary(removed)}
+
+    # E3: teach by demonstration. The hook sees each successful action; only
+    # state-changing steps are kept, and a browser tab id becomes "$tab".
+    _CAPTURE_SKIP_BROWSER = {
+        "read", "diagnose", "verify", "extract_table", "extract_list", "extract_paginated", "locate", "target_plan",
+        "list_tabs", "history", "bookmarks", "network", "screenshot", "watch_list", "parallel", "tab_group",
+        "release_tab",
+    }
+    _CAPTURE_SKIP_DESKTOP = {"screenshot", "observe", "list_windows", "uia_tree", "dialogs"}
+    _CAPTURE_SKIP_TERMINAL = {"read", "list"}
+    _CAPTURE_SKIP_FILE = {"read", "list", "search"}
+
+    def _capture_allowed(self, method: str) -> bool:
+        prefix, _, op = method.partition(".")
+        if prefix == "browser":
+            return op in BROWSER_OPS and op not in self._CAPTURE_SKIP_BROWSER and self._known_skill_method(method)
+        if prefix == "desktop":
+            return op in DESKTOP_OPS and op not in self._CAPTURE_SKIP_DESKTOP and self._known_skill_method(method)
+        if prefix == "terminal":
+            return op in TERMINAL_OPS and op not in self._CAPTURE_SKIP_TERMINAL and self._known_skill_method(method)
+        if prefix == "file":
+            return op in FILE_OPS and op not in self._CAPTURE_SKIP_FILE and self._known_skill_method(method)
+        if prefix == "office":
+            return self._known_skill_method(method)
+        return False
+
+    def _on_automation_action(self, method: str, args: dict[str, Any], result: dict[str, Any]) -> None:
+        if self._capture is None or len(self._capture["steps"]) >= 40:
+            return
+        if not self._features().is_enabled("E3") or not isinstance(result, dict) or result.get("ok") is False:
+            return
+        clean_method = str(method or "").strip().lower()
+        if not self._capture_allowed(clean_method):
+            return
+        raw = args if isinstance(args, dict) else {}
+        clean_args = {k: v for k, v in raw.items() if k not in ("worker", "profile", "headless", "expected_hwnd", "rhythm")}
+        target = ""
+        if clean_method.startswith("browser."):
+            if "tab_id" in clean_args:
+                clean_args["tab_id"] = "$tab"
+            target = str(clean_args.get("name") or clean_args.get("url") or clean_args.get("title") or "")
+        elif clean_method.startswith("desktop."):
+            if clean_args.get("x") is not None and clean_args.get("y") is not None:
+                target = f"{clean_args.get('x')},{clean_args.get('y')}"
+            target = target or str(clean_args.get("name") or clean_args.get("window_title_contains") or clean_args.get("title_contains") or clean_args.get("path") or "")
+        elif clean_method.startswith("office."):
+            target = str(clean_args.get("action") or clean_args.get("name") or "")
+        else:
+            target = str(clean_args.get("path") or clean_args.get("command") or clean_args.get("name") or clean_args.get("source") or "")
+        self._capture["steps"].append({
+            "method": clean_method, "target": target[:300], "args": clean_args, "expect": {}, "risk": "",
+        })
+
+    def _require_capture(self) -> None:
+        self._require("E3", "teach by demonstration")
+        self._require("E2", "saved skills")
+
+    def skills_capture_start(self, p: dict[str, Any]) -> dict[str, Any]:
+        self._require_capture()
+        if self._capture is not None:
+            raise BridgeError("bad_request", "A capture is already running. Stop it before starting another.")
+        name = validate_name(p.get("name"))
+        site = validate_site(p.get("site"))
+        goal = str(p.get("goal") or "").strip()[:1000]
+        self._capture = {"name": name, "site": site, "goal": goal, "steps": []}
+        self.emit("skills.capture", {"active": True, "name": name, "site": site})
+        return {"ok": True, "method": "skills.capture_start", "active": True, "name": name, "site": site, "steps": 0}
+
+    def skills_capture_stop(self, _p: dict[str, Any]) -> dict[str, Any]:
+        self._require_capture()
+        state = self._capture
+        self._capture = None
+        if state is None:
+            raise BridgeError("bad_request", "No capture is running.")
+        if not state["steps"]:
+            self.emit("skills.capture", {"active": False, "name": state["name"], "saved": False})
+            raise BridgeError("bad_request", "No steps were recorded. Run some actions while capture is on, then stop it.")
+        item = record_skill(
+            self.home, state["name"], state["steps"], site=state["site"], goal=state["goal"],
+            source="capture", overwrite=True, validate_method=self._known_skill_method,
+        )
+        self.emit("skills.capture", {"active": False, "name": state["name"], "saved": True})
+        return {"ok": True, "method": "skills.capture_stop", "skill": item, "steps": len(state["steps"])}
+
+    def skills_capture_status(self, _p: dict[str, Any]) -> dict[str, Any]:
+        self._require_capture()
+        state = self._capture
+        return {
+            "ok": True, "active": state is not None,
+            "name": state["name"] if state else "", "site": state["site"] if state else "",
+            "steps": len(state["steps"]) if state else 0,
+        }
+
+    # ---------- E4 fix knowledge ----------
+    def fixes_list(self, _p: dict[str, Any]) -> dict[str, Any]:
+        self._require("E4", "fix knowledge")
+        items = load_fixes(self.home)
+        return {"ok": True, "method": "fixes.list", "fixes": items, "count": len(items)}
+
+    def fixes_find(self, p: dict[str, Any]) -> dict[str, Any]:
+        self._require("E4", "fix knowledge")
+        items = find_fixes(self.home, self._str(p, "method"), p.get("target"))
+        return {"ok": True, "method": "fixes.find", "fixes": items, "count": len(items)}
+
+    def fixes_record(self, p: dict[str, Any]) -> dict[str, Any]:
+        self._require("E4", "fix knowledge")
+        item = record_fix(
+            self.home, p.get("method"), p.get("target"), p.get("failed_methods"), p.get("fix_method"),
+            notes=str(p.get("notes") or ""), details=str(p.get("details") or ""),
+        )
+        return {"ok": True, "method": "fixes.record", "fix": item}
+
+    def fixes_delete(self, p: dict[str, Any]) -> dict[str, Any]:
+        self._require("E4", "fix knowledge")
+        removed = delete_fix(self.home, self._str(p, "id"))
+        if removed is None:
+            raise BridgeError("not_found", f"No fix with id '{p.get('id')}' was found.")
+        return {"ok": True, "method": "fixes.delete", "deleted": removed}
+
+    # ---------- E5 plugins ----------
+    def plugins_list(self, _p: dict[str, Any]) -> dict[str, Any]:
+        self._require("E5", "plugins")
+        return list_plugins(self.home)
+
+    def plugins_get(self, p: dict[str, Any]) -> dict[str, Any]:
+        self._require("E5", "plugins")
+        return get_plugin(self.home, self._str(p, "name"))
+
+    def plugins_create(self, p: dict[str, Any]) -> dict[str, Any]:
+        self._require("E5", "plugins")
+        return create_plugin(self.home, p.get("name"), p.get("code"), p.get("description") or "", p.get("version"))
+
+    def plugins_test(self, p: dict[str, Any]) -> dict[str, Any]:
+        self._require("E5", "plugins")
+        return test_plugin(self.home, self._str(p, "name"), p.get("args") or {}, p.get("timeout_s"))
+
+    def plugins_install(self, p: dict[str, Any]) -> dict[str, Any]:
+        self._require("E5", "plugins")
+        return install_plugin(self.home, self._str(p, "name"))
+
+    def plugins_rollback(self, p: dict[str, Any]) -> dict[str, Any]:
+        self._require("E5", "plugins")
+        return rollback_plugin(self.home, self._str(p, "name"))
+
+    def plugins_run(self, p: dict[str, Any]) -> dict[str, Any]:
+        self._require("E5", "plugins")
+        return run_plugin(self.home, self._str(p, "name"), p.get("args") or {}, p.get("timeout_s"))
+
+    def plugins_sdk(self, _p: dict[str, Any]) -> dict[str, Any]:
+        self._require("E5", "plugins")
+        return sdk_docs()
+
+    # ---------- E6 MCP client ----------
+    def mcp_servers(self, _p: dict[str, Any]) -> dict[str, Any]:
+        self._require("E6", "MCP and local API")
+        return {"ok": True, "method": "mcp.servers", "servers": self.mcp.servers()}
+
+    def mcp_configure(self, p: dict[str, Any]) -> dict[str, Any]:
+        self._require("E6", "MCP and local API")
+        return {"ok": True, "method": "mcp.configure", "servers": self.mcp.configure(p.get("servers"))}
+
+    def mcp_tools(self, p: dict[str, Any]) -> dict[str, Any]:
+        self._require("E6", "MCP and local API")
+        return {"ok": True, "method": "mcp.tools", "server": self._str(p, "server"), "tools": self.mcp.tools(p.get("server"))}
+
+    def mcp_call(self, p: dict[str, Any]) -> dict[str, Any]:
+        self._require("E6", "MCP and local API")
+        result = self.mcp.call(p.get("server"), p.get("tool"), p.get("arguments"))
+        return {"ok": True, "method": "mcp.call", "server": str(p.get("server") or "").strip().lower(), "tool": str(p.get("tool") or ""), **result}
+
+    def mcp_disconnect(self, p: dict[str, Any]) -> dict[str, Any]:
+        self._require("E6", "MCP and local API")
+        return {"ok": True, "method": "mcp.disconnect", "servers": self.mcp.disconnect(p.get("server"))}
+
+    # ---------- E6 local authenticated API ----------
+    def _api_skill_list(self, _p: dict[str, Any]) -> dict[str, Any]:
+        self._require("E2", "saved skills")
+        items = [self._skill_summary(s) for s in load_skills(self.home)]
+        return {"ok": True, "skills": items, "count": len(items)}
+
+    def _api_fix_list(self, p: dict[str, Any]) -> dict[str, Any]:
+        self._require("E4", "fix knowledge")
+        if p.get("method"):
+            items = find_fixes(self.home, str(p.get("method")), p.get("target"))
+        else:
+            items = load_fixes(self.home)
+        return {"ok": True, "fixes": items, "count": len(items)}
+
+    def _api_status(self, _p: dict[str, Any]) -> dict[str, Any]:
+        snapshot = self._features().load()
+        stopped = False
+        if snapshot.get("A8"):
+            try:
+                stopped = bool(self.automation.stop_status().get("stopped"))
+            except Exception:
+                stopped = False
+        return {
+            "ok": True, "version": __version__, "protocol": PROTOCOL_VERSION, "home": str(self.home),
+            "enabled_features": sum(1 for value in snapshot.values() if value),
+            "stopped": stopped, "automation": platform_summary(),
+        }
+
+    def _api_chat(self, p: dict[str, Any]) -> dict[str, Any]:
+        message = p.get("message")
+        if not isinstance(message, str) or not message.strip() or len(message) > 8000:
+            raise BridgeError("bad_request", "message must be text of 1 to 8000 characters.")
+        request: dict[str, Any] = {"messages": [{"role": "user", "content": message.strip()}]}
+        for key in ("model", "provider_id", "purpose", "purpose", "temperature", "max_tokens"):
+            if p.get(key) is not None:
+                request[key] = p[key]
+        response = self.providers.chat(request)
+        return {"ok": True, **{k: v for k, v in response.items() if k != "ok"}}
+
+    def _api_stop(self, _p: dict[str, Any]) -> dict[str, Any]:
+        self._require("A8", "global stop")
+        return self.automation.stop()
+
+    def _api_resume(self, _p: dict[str, Any]) -> dict[str, Any]:
+        self._require("A8", "global stop")
+        return self.automation.resume()
+
+    def _api_routes(self) -> dict[tuple[str, str], Any]:
+        return {
+            ("GET", "/health"): lambda _p: {"ok": True, "status": "ok"},
+            ("GET", "/v1/status"): self._api_status,
+            ("GET", "/v1/skills"): self._api_skill_list,
+            ("POST", "/v1/skills"): self.skills_record,
+            ("GET", "/v1/fixes"): self._api_fix_list,
+            ("POST", "/v1/chat"): self._api_chat,
+            ("POST", "/v1/stop"): self._api_stop,
+            ("POST", "/v1/resume"): self._api_resume,
+        }
+
+    def api_start(self, p: dict[str, Any]) -> dict[str, Any]:
+        self._require("E6", "MCP and local API")
+        if self._api is None:
+            self._api = LocalApiServer(
+                self.home, self._api_routes(), port=p.get("port") if p.get("port") is not None else 0,
+            )
+        status = self._api.start()
+        self.emit("api.status", {"running": status.get("running"), "port": status.get("port")})
+        return {**status, "method": "api.start"}
+
+    def api_stop(self, _p: dict[str, Any]) -> dict[str, Any]:
+        self._require("E6", "MCP and local API")
+        if self._api is None:
+            return {"ok": True, "method": "api.stop", "running": False, "host": "127.0.0.1", "port": 0, "token_path": ""}
+        status = self._api.stop()
+        return {**status, "method": "api.stop"}
+
+    def api_status(self, _p: dict[str, Any]) -> dict[str, Any]:
+        self._require("E6", "MCP and local API")
+        if self._api is None:
+            return {"ok": True, "method": "api.status", "running": False, "host": "127.0.0.1", "port": 0, "token_path": ""}
+        return {**self._api.status(), "method": "api.status"}
+
     # ---------- switches and real tool names ----------
     def _make_feature_store(self) -> FeatureStore | None:
         return None
@@ -380,11 +740,22 @@ class Dispatcher:
             "file": [f"file.{op}" for op in FILE_OPS if features.is_enabled(FILE_OP_FEATURES[op])],
             "office": [f"office.{app}" for app in OFFICE_APPS] if features.is_enabled("A7") else [],
             "ai": ["ai.vision"] if features.is_enabled("A2") else [],
+            "skills": ["skill.run", "skill.record", "skill.list"] if features.is_enabled("E2") else [],
             "connectors": {cid: [f"connector.{cid}.{action}" for action in actions] for cid, actions in self.connectors.actions().items()},
             "memory": ["memory.remember", "memory.forget"],
         }
 
     def shutdown(self, _p: dict[str, Any]) -> dict[str, Any]:
+        self._capture = None
+        if self._api is not None:
+            try:
+                self._api.stop()
+            except Exception:
+                pass
+        try:
+            self.mcp.close()
+        except Exception:
+            pass
         try:
             self.automation.close()
         except Exception:

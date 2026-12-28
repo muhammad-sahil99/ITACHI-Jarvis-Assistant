@@ -558,8 +558,12 @@ public sealed class AgentTeamSystem : IAsyncDisposable
             try { memories = await _system.Memory.RecallAsync(query, memoryNamespaces, 6, ct).ConfigureAwait(false); }
             catch (Exception e) when (e is not OperationCanceledException) { memories = Array.Empty<MemoryEntry>(); }
             IReadOnlyList<ShortTermEntry> recent = await _system.Memory.RecentShortTermAsync(isChef ? session : "agent:" + Name, isChef ? 16 : 8, ct).ConfigureAwait(false);
+            // E1: past episodes are recalled separately from long-term facts.
+            IReadOnlyList<EpisodicEntry> episodes;
+            try { episodes = await _system.Memory.RecallEpisodesAsync(query, memoryNamespaces, 4, ct).ConfigureAwait(false); }
+            catch (Exception e) when (e is not OperationCanceledException) { episodes = Array.Empty<EpisodicEntry>(); }
             var context = new AgentTurnContext(Profile, Profile.TeamId, Profile.Leader, Profile.Goal, Profile.Leader != null && Profile.Leader.Equals(Name, StringComparison.OrdinalIgnoreCase),
-                batch.Select(e => e.Message).ToList(), memories, recent, _system.Teammates(this));
+                batch.Select(e => e.Message).ToList(), memories, recent, _system.Teammates(this), episodes);
 
             var decision = await _system.Brain.DecideAsync(context, ct).ConfigureAwait(false) ?? new AgentDecision();
             var actions = decision.Actions ?? new();
@@ -698,6 +702,8 @@ public sealed class AgentTeamSystem : IAsyncDisposable
             string content = $"Result from {Name} ({Profile.Role}): {finalText}";
             if (content.Length > 4000) content = content[..4000];
             try { await _system.Memory.RememberAsync(ns, $"result:{Name}:{Guid.NewGuid():N}", content, "agent-result " + Profile.Role, 0.4, Name, ct).ConfigureAwait(false); } catch { }
+            // E1: keep a dated episode of what happened, separate from long-term facts.
+            try { await _system.Memory.AddEpisodeAsync(ns, Name, "result", $"Result from {Name}", finalText, "agent-result " + Profile.Role, ct).ConfigureAwait(false); } catch { }
         }
     }
 }

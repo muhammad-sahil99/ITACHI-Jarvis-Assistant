@@ -65,7 +65,8 @@ public class CoreFeatureTests
         Assert.True(new FeatureFlags().IsEnabled("A8"));
         Assert.True(new FeatureFlags().IsEnabled("A4"));
         Assert.True(new FeatureFlags().IsEnabled("A7"));
-        Assert.False(new FeatureFlags().IsEnabled("E2"));
+        Assert.True(new FeatureFlags().IsEnabled("E2"));
+        Assert.True(new FeatureFlags().IsEnabled("E6"));
         Assert.False(Flags("A8").IsEnabled("A8"));
     }
 

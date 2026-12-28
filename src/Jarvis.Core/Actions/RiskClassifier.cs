@@ -55,6 +55,9 @@ public static class RiskClassifier
         args ??= new Dictionary<string, object?>();
         if (m == "memory.forget") return ("delete", "memory.forget deletes a memory");
         if (m == "memory.remember") return ("write", "memory.remember writes a memory");
+        if (m == "skill.run") return ("read", "replays a saved skill; every step keeps its own risk check");
+        if (m == "skill.list") return ("read", "lists saved skills");
+        if (m == "skill.record") return ("write", "saves a reusable skill");
 
         if (m.StartsWith("connector.", StringComparison.Ordinal))
         {

@@ -59,7 +59,7 @@ class ActionError(RuntimeError):
 
 class AutomationService:
     def __init__(self, home: Path | str, emit: Any = None, features: Any = None, api_lookup: Any = None,
-                 skill_lookup: Any = None, vision_lookup: Any = None):
+                 skill_lookup: Any = None, vision_lookup: Any = None, action_hook: Any = None):
         self.home = Path(home)
         self.emit = emit or (lambda _n, _d: None)
         self._lock = threading.Lock()
@@ -73,6 +73,7 @@ class AutomationService:
         self.api_lookup = api_lookup
         self.skill_lookup = skill_lookup
         self.vision_lookup = vision_lookup
+        self.action_hook = action_hook
         if features is not None:
             self._feature = features
         else:
@@ -200,21 +201,34 @@ class AutomationService:
         except ImageError as exc:
             raise ActionError("capture_failed", str(exc)) from exc
 
+    def _hook(self, method: str, args: dict[str, Any], result: dict[str, Any]) -> None:
+        """E3: tell the observer about a successful action. Never breaks the action."""
+        if self.action_hook is None:
+            return
+        try:
+            self.action_hook(method, args, result)
+        except Exception:
+            pass
+
     def execute(self, method: str, args: dict[str, Any] | None = None) -> dict[str, Any]:
         args = args or {}
         try:
             self._check_stop()
             if method.startswith("browser."):
-                return self._browser_action(method, args)
-            if method.startswith("desktop."):
-                return self._desktop_action(method, args)
-            if method.startswith("terminal."):
-                return self._terminal_action(method, args)
-            if method.startswith("file."):
-                return self._file_action(method, args)
-            if method.startswith("office."):
-                return self._office_action(method, args)
-            raise ActionError("unknown_action", f"Unknown action method: {method}")
+                result = self._browser_action(method, args)
+            elif method.startswith("desktop."):
+                result = self._desktop_action(method, args)
+            elif method.startswith("terminal."):
+                result = self._terminal_action(method, args)
+            elif method.startswith("file."):
+                result = self._file_action(method, args)
+            elif method.startswith("office."):
+                result = self._office_action(method, args)
+            else:
+                raise ActionError("unknown_action", f"Unknown action method: {method}")
+            if isinstance(result, dict) and result.get("ok") is not False:
+                self._hook(method, args, result)
+            return result
         except ActionError:
             raise
         except BrowserError as exc:
