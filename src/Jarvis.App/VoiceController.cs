@@ -112,6 +112,25 @@ internal sealed class VoiceController
             _speaking = false;
             Notify();
         }
+        // H6: closing or interrupting must not leave the microphone indicator on.
+        if (_recording || _listening)
+        {
+            _recording = false;
+            _listening = false;
+            _ = SetMicAsync(false);
+            Notify();
+        }
+    }
+
+    /// <summary>H6: tell the sidecar that JARVIS is recording the microphone (or has stopped).</summary>
+    private async Task SetMicAsync(bool active)
+    {
+        if (!_runtime.Features.IsEnabled("H6")) return;
+        try
+        {
+            await _runtime.Bridge.CallAsync("guard.mic", new Dictionary<string, object?> { ["active"] = active, ["reason"] = "voice input" }, TimeSpan.FromSeconds(3)).ConfigureAwait(false);
+        }
+        catch { /* the guard indicator is advisory; never block recording or stopping on it */ }
     }
 
     /// <summary>Speak text with neural TTS. Returns an error text, or null when the audio started.</summary>
@@ -188,6 +207,7 @@ internal sealed class VoiceController
         if (error.Length > 0) return error;
         _recording = true;
         _listening = true;
+        _ = SetMicAsync(true);
         _recordingPath = Path.Combine(_runtime.Home, "voice", "input-" + DateTime.Now.ToString("yyyyMMdd-HHmmss") + ".wav");
         _sounds.Play("listen");
         Notify();
@@ -201,6 +221,7 @@ internal sealed class VoiceController
         string path = _recordingPath;
         _recording = false;
         _listening = false;
+        _ = SetMicAsync(false);
         Notify();
         string recordError = VoiceIo.StopRecording(path);
         if (recordError.Length > 0)

@@ -815,8 +815,8 @@ class UsageK12Tests(unittest.TestCase):
 class FeatureKTests(unittest.TestCase):
     def test_k_switches_are_on_and_only_h6_h7_j2_j3_stay_off(self):
         self.assertEqual(len(DEFAULT_FEATURES), 67)
-        self.assertEqual(sum(1 for v in DEFAULT_FEATURES.values() if v), 63)
-        self.assertEqual({k for k, v in DEFAULT_FEATURES.items() if not v}, {"H6", "H7", "J2", "J3"})
+        self.assertEqual(sum(1 for v in DEFAULT_FEATURES.values() if v), 65)
+        self.assertEqual({k for k, v in DEFAULT_FEATURES.items() if not v}, {"J2", "J3"})
         for fid in ("K1", "K2", "K3", "K4", "K5", "K6", "K7", "K8", "K9", "K10", "K11", "K12"):
             self.assertTrue(DEFAULT_FEATURES[fid], fid)
 

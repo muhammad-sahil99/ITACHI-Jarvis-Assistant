@@ -22,12 +22,12 @@ public class ProductKTests
         null, null, null, false, Array.Empty<AgentMessage>(), Array.Empty<MemoryEntry>(), Array.Empty<ShortTermEntry>(), Array.Empty<string>());
 
     [Fact]
-    public void K_group_switches_default_on_and_only_h6_h7_j2_j3_stay_off()
+    public void K_group_switches_default_on_and_only_j2_j3_stay_off()
     {
         var defaults = new FeatureFlags();
         foreach (string id in new[] { "K1", "K2", "K3", "K4", "K5", "K6", "K7", "K8", "K9", "K10", "K11", "K12" })
             Assert.True(defaults.IsEnabled(id), id);
-        foreach (string id in new[] { "H6", "H7", "J2", "J3" })
+        foreach (string id in new[] { "J2", "J3" })
             Assert.False(defaults.IsEnabled(id), id);
         // An explicit switch map still wins (kill switch).
         Assert.False(Flags("K1").IsEnabled("K1"));

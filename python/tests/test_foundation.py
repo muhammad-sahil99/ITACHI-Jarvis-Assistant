@@ -24,8 +24,8 @@ class FeatureStoreTests(unittest.TestCase):
 
     def test_defaults_match_the_audit(self):
         self.assertEqual(len(DEFAULT_FEATURES), 67)
-        self.assertEqual(sum(1 for v in DEFAULT_FEATURES.values() if v), 63)  # A-K groups built
-        self.assertEqual(sum(1 for v in DEFAULT_FEATURES.values() if not v), 4)  # H6, H7, J2, J3 not built yet
+        self.assertEqual(sum(1 for v in DEFAULT_FEATURES.values() if v), 65)  # all groups built; H6/H7 now on
+        self.assertEqual(sum(1 for v in DEFAULT_FEATURES.values() if not v), 2)  # J2 (needs a certificate), J3 (needs a cloud service)
         self.assertTrue(DEFAULT_FEATURES["C1"])
         self.assertTrue(DEFAULT_FEATURES["A4"])
         self.assertTrue(DEFAULT_FEATURES["E2"])
@@ -52,7 +52,7 @@ class FeatureStoreTests(unittest.TestCase):
         saved = json.loads(self.store.path.read_text(encoding="utf-8"))
         self.assertEqual(saved["version"], 1)
         self.assertTrue(saved["features"]["A4"])
-        self.assertFalse(saved["features"]["H6"])  # other switches keep their defaults
+        self.assertFalse(saved["features"]["J2"])  # other switches keep their defaults
         if os.name == "posix":
             self.assertEqual(stat.S_IMODE(self.store.path.stat().st_mode), 0o600)
         self.store.set("A4", False)
@@ -204,9 +204,9 @@ class SidecarFoundationRouteTests(unittest.TestCase):
         self.assertTrue(out["features"]["A4"])
         self.assertTrue(out["features"]["E2"])
         self.assertTrue(out["features"]["F3"])
-        out = self.disp.dispatch("features.set", {"feature_id": "H6", "enabled": True})
-        self.assertTrue(out["features"]["H6"])
-        self.assertTrue(FeatureStore(self.home).is_enabled("H6"))
+        out = self.disp.dispatch("features.set", {"feature_id": "J2", "enabled": True})
+        self.assertTrue(out["features"]["J2"])
+        self.assertTrue(FeatureStore(self.home).is_enabled("J2"))
         with self.assertRaises(Exception) as bad_id:
             self.disp.dispatch("features.set", {"feature_id": "nope", "enabled": True})
         self.assertEqual(getattr(bad_id.exception, "code", ""), "bad_request")

@@ -38,8 +38,10 @@ from .benchmark import GOAL_RATE, BenchmarkError, BenchmarkRunner
 from .briefing import BriefingService
 from .business import BusinessStore
 from .documents import extract_fields, fill_form, read_pdf
+from .guard import GuardError, PrivacyGuard
 from .health import scan as health_scan
 from .inbox import InboxService
+from .lock import LockError, LockStore
 from .meetings import MeetingStore
 from .phone import PhoneCompanion
 from .plan import dry_run as plan_dry_run
@@ -88,8 +90,12 @@ class Dispatcher:
             keys = openai_keys()
             return keys[0] if keys else None
 
+        # H6 privacy guard and H7 app lock.
+        self.guard = PrivacyGuard(self.home, emit=self.emit, features=lambda fid: self._features().is_enabled(fid))
+        self.lock = LockStore(self.home)
         self.automation = AutomationService(
             self.home, emit=self.emit,
+            guard=self.guard,
             features=lambda fid: self._features().is_enabled(fid),
             api_lookup=lambda host, hint: self._api_lookup(host, hint),
             skill_lookup=lambda host, name: self._skill_lookup(host, name),
@@ -178,6 +184,11 @@ class Dispatcher:
             "phone.inbox": self.k_phone_inbox, "phone.ack": self.k_phone_ack,
             "health.scan": self.k_health_scan,
             "usage.report": self.k_usage_report, "usage.record_task": self.k_usage_record_task,
+            # H6 privacy guard and H7 app lock.
+            "guard.rules": self.h_guard_rules, "guard.status": self.h_guard_status, "guard.mic": self.h_guard_mic,
+            "lock.status": self.h_lock_status, "lock.setup": self.h_lock_setup, "lock.unlock": self.h_lock_unlock,
+            "lock.change": self.h_lock_change, "lock.recover": self.h_lock_recover, "lock.disable": self.h_lock_disable,
+            "lock.enable": self.h_lock_enable,
             "features.get": self.features_get, "features.set": self.features_set,
             "vault.status": self.vault_status,
             "tools.list": self.tools_list,
@@ -225,6 +236,8 @@ class Dispatcher:
             raise BridgeError(exc.code, exc.message) from exc
         except (HoloError, ControlError, HardwareError, PrivacyError, BenchmarkError) as exc:
             raise BridgeError("bad_request", str(exc)) from exc
+        except (GuardError, LockError) as exc:
+            raise BridgeError(exc.code, exc.message) from exc
         except VoiceError as exc:
             raise BridgeError(exc.code, exc.message) from exc
         except SecretStoreError as exc:
@@ -1001,6 +1014,55 @@ class Dispatcher:
     def k_usage_record_task(self, p: dict[str, Any]) -> dict[str, Any]:
         self._require("K12", "usage report")
         return self.task_metrics.record(p.get("task") if isinstance(p.get("task"), dict) else p)
+
+    # ---------- H6 privacy guard, H7 app lock ----------
+    def h_guard_rules(self, p: dict[str, Any]) -> dict[str, Any]:
+        self._require("H6", "privacy guard")
+        if "patch" in p and p.get("patch") is not None:
+            rules = self.guard.set_rules(p.get("patch"))
+        else:
+            rules = self.guard.rules()
+        return {"ok": True, "rules": rules}
+
+    def h_guard_status(self, _p: dict[str, Any]) -> dict[str, Any]:
+        self._require("H6", "privacy guard")
+        return self.guard.status()
+
+    def h_guard_mic(self, p: dict[str, Any]) -> dict[str, Any]:
+        self._require("H6", "privacy guard")
+        active = p.get("active")
+        if not isinstance(active, bool):
+            raise BridgeError("bad_request", "Parameter 'active' must be true or false.")
+        return {"ok": True, "in_use": self.guard.set_mic(active, str(p.get("reason") or "voice input"))}
+
+    def h_lock_status(self, _p: dict[str, Any]) -> dict[str, Any]:
+        if not self._features().is_enabled("H7"):
+            return {"ok": True, "configured": False, "enabled": False, "locked": False, "enabled_feature": False}
+        return {"ok": True, **self.lock.status(), "enabled_feature": True}
+
+    def h_lock_setup(self, p: dict[str, Any]) -> dict[str, Any]:
+        self._require("H7", "app lock")
+        return self.lock.setup(p.get("password"), p.get("recovery_code"))
+
+    def h_lock_unlock(self, p: dict[str, Any]) -> dict[str, Any]:
+        self._require("H7", "app lock")
+        return self.lock.unlock(p.get("password"))
+
+    def h_lock_change(self, p: dict[str, Any]) -> dict[str, Any]:
+        self._require("H7", "app lock")
+        return self.lock.change(p.get("current"), p.get("new_password"))
+
+    def h_lock_recover(self, p: dict[str, Any]) -> dict[str, Any]:
+        self._require("H7", "app lock")
+        return self.lock.recover(p.get("recovery_code"), p.get("new_password"))
+
+    def h_lock_disable(self, p: dict[str, Any]) -> dict[str, Any]:
+        self._require("H7", "app lock")
+        return self.lock.disable(p.get("password"))
+
+    def h_lock_enable(self, _p: dict[str, Any]) -> dict[str, Any]:
+        self._require("H7", "app lock")
+        return self.lock.enable()
 
     # ---------- switches and real tool names ----------
     def _make_feature_store(self) -> FeatureStore | None:

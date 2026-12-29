@@ -9,6 +9,8 @@ public enum PaletteActionKind
     HealthScan,
     PhoneStart,
     PhoneStop,
+    LockSetup,
+    LockDisable,
 }
 
 /// <summary>K1: one entry in the command palette.</summary>
@@ -36,6 +38,8 @@ public static class CommandCatalog
         list.Add(new PaletteCommand("health.scan", "Run self-health scan", "K11 · check data files, connectors and skills; list fixes", "health doctor diagnose scan check fixes k11", PaletteActionKind.HealthScan));
         list.Add(new PaletteCommand("phone.start", "Start phone companion", "K10 · LAN page for notes from your phone (trusted network only)", "phone companion mobile start lan k10", PaletteActionKind.PhoneStart));
         list.Add(new PaletteCommand("phone.stop", "Stop phone companion", "K10 · close the phone page server", "phone companion mobile stop close k10", PaletteActionKind.PhoneStop));
+        list.Add(new PaletteCommand("lock.setup", "Set up app lock", "H7 · password and a one-time recovery code for JARVIS start", "lock password security recovery setup app h7", PaletteActionKind.LockSetup));
+        list.Add(new PaletteCommand("lock.disable", "Turn off app lock", "H7 · removes the start password after you enter it", "lock password security off disable remove h7", PaletteActionKind.LockDisable));
         return list;
     }
 

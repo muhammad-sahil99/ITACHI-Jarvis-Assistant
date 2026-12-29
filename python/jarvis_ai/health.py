@@ -13,6 +13,7 @@ _DATA_FILES = (
     "features.json", "providers.json", "quota_state.json", "privacy.json", "skills.json", "fixes.json",
     "hardware_rules.json", "schedules.json", "business.json", "meetings.json", "inbox_drafts.json",
     "companion.json", "task_metrics.json", "checkpoints.json", "benchmarks.json",
+    "privacy_guard.json", "lock.json",
 )
 
 

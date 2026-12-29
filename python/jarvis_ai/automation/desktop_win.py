@@ -164,6 +164,27 @@ def _window_class(user32: Any, hwnd: int) -> str:
     return buf.value
 
 
+def _process_name(pid: int) -> str:
+    """H6: process file name for a window, so excluded-app process rules can match."""
+    if os.name != "nt" or not pid:
+        return ""
+    try:
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.OpenProcess(0x1000, False, int(pid))  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not handle:
+            return ""
+        try:
+            buf = ctypes.create_unicode_buffer(1024)
+            size = wt.DWORD(1024)
+            if kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+                return buf.value.rsplit("\\", 1)[-1]
+            return ""
+        finally:
+            kernel32.CloseHandle(handle)
+    except Exception:
+        return ""
+
+
 class WindowsDesktopDriver:
     def __init__(self, timing: Timing = DEFAULT_TIMING):
         if os.name != "nt":
@@ -325,7 +346,7 @@ class WindowsDesktopDriver:
         pid = wt.DWORD(0)
         if hwnd:
             self.user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
-        return {"hwnd": hwnd, "pid": int(pid.value), "title": _window_title(self.user32, hwnd) if hwnd else "", "class_name": _window_class(self.user32, hwnd) if hwnd else ""}
+        return {"hwnd": hwnd, "pid": int(pid.value), "process": _process_name(int(pid.value)), "title": _window_title(self.user32, hwnd) if hwnd else "", "class_name": _window_class(self.user32, hwnd) if hwnd else ""}
 
     def focus(self, title_contains: str) -> dict[str, Any]:
         needle = (title_contains or "").strip().lower()
@@ -376,7 +397,7 @@ class WindowsDesktopDriver:
                 self.user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
                 found.append({
                     "hwnd": int(hwnd), "title": title, "class_name": _window_class(self.user32, hwnd),
-                    "pid": int(pid.value), "minimized": bool(self.user32.IsIconic(hwnd)),
+                    "pid": int(pid.value), "process": _process_name(int(pid.value)), "minimized": bool(self.user32.IsIconic(hwnd)),
                     "rect": {"x": int(rect.left), "y": int(rect.top), "width": width, "height": height},
                 })
             except Exception:
@@ -398,7 +419,7 @@ class WindowsDesktopDriver:
             raise DesktopError("launch_failed", f"The app could not start: {type(exc).__name__}") from exc
         return {"pid": int(proc.pid), "app": argv[0]}
 
-    def screenshot(self, path: Path | str | None = None, region: dict[str, int] | None = None) -> dict[str, Any]:
+    def screenshot(self, path: Path | str | None = None, region: dict[str, int] | None = None, mask_rects: list[dict[str, Any]] | None = None) -> dict[str, Any]:
         b = self.bounds()
         region = region or b
         x = max(b["x"], int(region["x"]))
@@ -414,6 +435,17 @@ class WindowsDesktopDriver:
         try:
             if not self.gdi32.BitBlt(mem, 0, 0, w, h, hdc, x, y, SRCCOPY):
                 raise DesktopError("capture_failed", "Windows could not copy the screen image.")
+            # H6: paint excluded windows black before reading the pixels back.
+            for mask in mask_rects or []:
+                try:
+                    mx = max(x, int(mask.get("x", 0)))
+                    my = max(y, int(mask.get("y", 0)))
+                    mw = min(x + w, int(mask.get("x", 0)) + int(mask.get("width", 0))) - mx
+                    mh = min(y + h, int(mask.get("y", 0)) + int(mask.get("height", 0))) - my
+                    if mw > 0 and mh > 0:
+                        self.gdi32.PatBlt(mem, mx - x, my - y, mw, mh, 0x00000042)  # BLACKNESS
+                except Exception:
+                    pass
             header = BITMAPINFOHEADER()
             header.biSize = ctypes.sizeof(BITMAPINFOHEADER)
             header.biWidth = w

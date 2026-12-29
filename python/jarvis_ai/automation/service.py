@@ -1,6 +1,7 @@
 """Action execution and independent verification for desktop, browser and local tools."""
 from __future__ import annotations
 
+import contextlib
 import os
 import threading
 import urllib.parse
@@ -60,7 +61,8 @@ class ActionError(RuntimeError):
 
 class AutomationService:
     def __init__(self, home: Path | str, emit: Any = None, features: Any = None, api_lookup: Any = None,
-                 skill_lookup: Any = None, vision_lookup: Any = None, action_hook: Any = None, web_transport: Any = None):
+                 skill_lookup: Any = None, vision_lookup: Any = None, action_hook: Any = None, web_transport: Any = None,
+                 guard: Any = None):
         self.home = Path(home)
         self.emit = emit or (lambda _n, _d: None)
         self._lock = threading.Lock()
@@ -75,6 +77,8 @@ class AutomationService:
         self.skill_lookup = skill_lookup
         self.vision_lookup = vision_lookup
         self.action_hook = action_hook
+        # H6: excluded-app checks, screenshot masking and the in-use indicator.
+        self.guard = guard
         # C6: tests pass a scripted transport here; production uses urllib.
         self.web_transport = web_transport
         if features is not None:
@@ -91,6 +95,30 @@ class AutomationService:
     def _require_feature(self, feature_id: str) -> None:
         if feature_id and not self.enabled(feature_id):
             raise ActionError("feature_disabled", f"The {feature_id} feature switch is off.")
+
+    # ---------- H6 privacy guard ----------
+    def _screen_use(self, method: str) -> Any:
+        if self.guard is not None and (method.startswith("desktop.") or method == "browser.screenshot"):
+            return self.guard.screen_use(method)
+        return contextlib.nullcontext()
+
+    def _guard_check(self, foreground: Any, action: str) -> None:
+        if self.guard is None:
+            return
+        from ..guard import GuardError
+
+        try:
+            self.guard.check_foreground(foreground if isinstance(foreground, dict) else {}, action)
+        except GuardError as exc:
+            raise ActionError(exc.code, exc.message) from exc
+
+    def _mask_rects(self, desktop: Any) -> list[dict[str, Any]]:
+        if self.guard is None:
+            return []
+        try:
+            return self.guard.mask_rects(desktop.list_windows(include_untitled=True), None)
+        except Exception:
+            return []
 
     # ---------- A8 global stop ----------
     def stop(self) -> dict[str, Any]:
@@ -188,7 +216,9 @@ class AutomationService:
             d = self.desktop()
         except DesktopError as exc:
             raise ActionError(exc.code, exc.message) from exc
-        shot = d.screenshot()
+        capture = self.guard.screen_use("screen capture") if self.guard is not None else contextlib.nullcontext()
+        with capture:
+            shot = d.screenshot(mask_rects=self._mask_rects(d))
         path = Path(str(shot.get("path") or ""))
         try:
             raw = path.read_bytes()
@@ -217,20 +247,21 @@ class AutomationService:
         args = args or {}
         try:
             self._check_stop()
-            if method.startswith("browser."):
-                result = self._browser_action(method, args)
-            elif method.startswith("desktop."):
-                result = self._desktop_action(method, args)
-            elif method.startswith("terminal."):
-                result = self._terminal_action(method, args)
-            elif method.startswith("file."):
-                result = self._file_action(method, args)
-            elif method.startswith("office."):
-                result = self._office_action(method, args)
-            elif method.startswith("web."):
-                result = self._web_action(method, args)
-            else:
-                raise ActionError("unknown_action", f"Unknown action method: {method}")
+            with self._screen_use(method):
+                if method.startswith("browser."):
+                    result = self._browser_action(method, args)
+                elif method.startswith("desktop."):
+                    result = self._desktop_action(method, args)
+                elif method.startswith("terminal."):
+                    result = self._terminal_action(method, args)
+                elif method.startswith("file."):
+                    result = self._file_action(method, args)
+                elif method.startswith("office."):
+                    result = self._office_action(method, args)
+                elif method.startswith("web."):
+                    result = self._web_action(method, args)
+                else:
+                    raise ActionError("unknown_action", f"Unknown action method: {method}")
             if isinstance(result, dict) and result.get("ok") is not False:
                 self._hook(method, args, result)
             return result
@@ -274,7 +305,7 @@ class AutomationService:
                 evidence: dict[str, Any] = dict(fg)
                 if expect.get("screenshot") or args.get("screenshot"):
                     try:
-                        shot = d.screenshot()
+                        shot = d.screenshot(mask_rects=self._mask_rects(d))
                         evidence["screenshot"] = shot.get("path")
                         evidence["screen_size"] = [shot.get("width"), shot.get("height")]
                     except Exception as exc:
@@ -645,6 +676,7 @@ class AutomationService:
         if needle:
             for window in d.list_windows(include_untitled=True):
                 if needle in str(window.get("title") or "").lower():
+                    self._guard_check(window, "desktop.target")
                     return int(window["hwnd"])
             raise DesktopError("window_not_found", f"No visible window title contains '{needle}'.")
         hwnd = int(d.foreground().get("hwnd") or 0)
@@ -720,6 +752,10 @@ class AutomationService:
         if feature and not self._feature(feature):
             raise ActionError("feature_disabled", f"The {feature} feature switch is off.")
         d = self.desktop()
+        if op == "focus":
+            self._guard_check({"title": str(args.get("title_contains") or "")}, method)
+        elif op in ("click", "double_click", "right_click", "move", "scroll", "press", "type", "uia_type", "uia_invoke", "dialog_answer", "screenshot"):
+            self._guard_check(d.foreground(), method)
         if op in ("click", "double_click", "right_click"):
             x, y = float(args.get("x", 500)), float(args.get("y", 500))
             res = d.click_grid(x, y, button="right" if op == "right_click" else "left", clicks=2 if op == "double_click" else 1)
@@ -747,14 +783,14 @@ class AutomationService:
             res = d.focus(str(args.get("title_contains") or ""))
             return {"ok": True, "method": "desktop.focus", "target": args.get("title_contains", ""), **res}
         if op == "screenshot":
-            res = d.screenshot()
+            res = d.screenshot(mask_rects=self._mask_rects(d))
             return {"ok": True, "method": "desktop.screenshot", "target": "screen", **res}
         if op == "observe":
             fg = d.foreground()
             out: dict[str, Any] = {"ok": True, "method": "desktop.observe", **fg}
             if args.get("screenshot"):
                 try:
-                    shot = d.screenshot()
+                    shot = d.screenshot(mask_rects=self._mask_rects(d))
                     out.update({"screenshot": shot["path"], "screen_size": [shot["width"], shot["height"]]})
                 except Exception as exc:
                     out["screenshot_error"] = type(exc).__name__

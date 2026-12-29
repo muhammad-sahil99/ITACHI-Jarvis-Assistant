@@ -45,6 +45,7 @@ public sealed class MainForm : Form
     private readonly TableLayoutPanel _centerLayout = new();
     private readonly Label _topStatus = Theme.MakeLabel("● CONNECTING", Theme.SmallBold, Theme.Amber);
     private readonly Label _statusLeft = Theme.MakeLabel("Ready", Theme.Small, Theme.Muted);
+    private readonly Label _inUseLabel = Theme.MakeLabel("", Theme.SmallBold, Theme.Amber);
     private readonly Label _statusRight = Theme.MakeLabel("", Theme.Small, Theme.Dim);
     private readonly System.Windows.Forms.Timer _uiTimer = new() { Interval = 500 };
     private readonly Queue<ApprovalRequest> _approvalQueue = new();
@@ -289,14 +290,20 @@ public sealed class MainForm : Form
         status.Paint += (_, e) => { using var pen = new Pen(Theme.Line); e.Graphics.DrawLine(pen, 0, 0, status.Width, 0); };
         _statusLeft.AutoSize = false;
         _statusLeft.Location = new Point(16, 5);
-        _statusLeft.Size = new Size(700, 18);
+        _statusLeft.Size = new Size(530, 18);
         _statusLeft.Font = Theme.Small;
+        // H6: shows when JARVIS is using the screen or the microphone.
+        _inUseLabel.AutoSize = false;
+        _inUseLabel.TextAlign = ContentAlignment.MiddleRight;
+        _inUseLabel.Location = new Point(555, 5);
+        _inUseLabel.Size = new Size(190, 18);
+        _inUseLabel.Font = Theme.SmallBold;
         _statusRight.AutoSize = false;
         _statusRight.TextAlign = ContentAlignment.MiddleRight;
         _statusRight.Location = new Point(760, 5);
         _statusRight.Size = new Size(600, 18);
         _statusRight.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
-        status.Controls.AddRange(new Control[] { _statusLeft, _statusRight });
+        status.Controls.AddRange(new Control[] { _statusLeft, _inUseLabel, _statusRight });
         _statusRight.Text = "home " + _runtime.Home;
 
         root.Controls.Add(top, 0, 0);
@@ -319,6 +326,7 @@ public sealed class MainForm : Form
         _activity.Add("system", "JARVIS desktop cockpit started. Python sidecar connected; protocol " + BridgeClient.ProtocolVersion + ".");
         _ = _sounds.LoadAsync();
         _ = _voice.RefreshAsync();
+        _ = RefreshGuardAsync();
     }
 
     private static Button WindowButton(string glyph, bool close)
@@ -499,6 +507,7 @@ public sealed class MainForm : Form
                     OpenPanel(view.GetString() ?? "");
                 else if (name == "hardware.alert") OnHardwareAlert(data);
                 else if (name == "scheduler.due") OnSchedulerDue(data);
+                else if (name == "guard.indicator") ApplyInUse(data);
                 else if (name == "hardware.alert_cleared")
                 {
                     string subject = data.ValueKind == System.Text.Json.JsonValueKind.Object && data.TryGetProperty("subject", out var subj) && subj.ValueKind == System.Text.Json.JsonValueKind.String ? subj.GetString() ?? "hardware" : "hardware";
@@ -718,6 +727,12 @@ public sealed class MainForm : Form
                 case Jarvis.Core.Features.PaletteActionKind.PhoneStop:
                     await PhoneCompanionAsync(false);
                     break;
+                case Jarvis.Core.Features.PaletteActionKind.LockSetup:
+                    await SetupAppLockAsync();
+                    break;
+                case Jarvis.Core.Features.PaletteActionKind.LockDisable:
+                    await DisableAppLockAsync();
+                    break;
             }
         }
         catch (Exception e)
@@ -764,6 +779,60 @@ public sealed class MainForm : Form
         _chat.AddSystemNote(string.Join("\r\n", lines));
         _activity.Add("health", "Self-health scan finished.");
         SetStatus("Self-health scan finished. Results are in Chat.");
+    }
+
+    // ---------- H6 in-use indicator, H7 app lock ----------
+    private async Task RefreshGuardAsync()
+    {
+        if (IsDisposed || !_runtime.Features.IsEnabled("H6")) return;
+        try
+        {
+            var data = await _runtime.Bridge.CallAsync("guard.status", null, TimeSpan.FromSeconds(5));
+            if (data.ValueKind == System.Text.Json.JsonValueKind.Object && data.TryGetProperty("in_use", out var inUse)) ApplyInUse(inUse);
+        }
+        catch { /* guard status is optional; the label stays empty */ }
+    }
+
+    private void ApplyInUse(System.Text.Json.JsonElement inUse)
+    {
+        if (IsDisposed || inUse.ValueKind != System.Text.Json.JsonValueKind.Object) return;
+        bool screen = inUse.TryGetProperty("screen", out var s) && s.ValueKind == System.Text.Json.JsonValueKind.True;
+        bool mic = inUse.TryGetProperty("mic", out var m) && m.ValueKind == System.Text.Json.JsonValueKind.True;
+        _inUseLabel.Text = screen && mic ? "● SCREEN + MIC IN USE" : screen ? "● SCREEN IN USE" : mic ? "● MIC IN USE" : "";
+        _inUseLabel.ForeColor = screen ? Theme.Amber : Theme.Cyan;
+    }
+
+    private async Task SetupAppLockAsync()
+    {
+        if (!_runtime.Features.IsEnabled("H7"))
+        {
+            _chat.AddSystemNote("The app lock (H7) is switched off.");
+            return;
+        }
+        string? password = LockDialog.AskNewPassword();
+        if (password is null) return;
+        var data = await _runtime.Bridge.CallAsync("lock.setup", new Dictionary<string, object?> { ["password"] = password }, TimeSpan.FromSeconds(30));
+        string code = data.ValueKind == System.Text.Json.JsonValueKind.Object && data.TryGetProperty("recovery_code", out var c) && c.ValueKind == System.Text.Json.JsonValueKind.String ? c.GetString() ?? "" : "";
+        if (code.Length > 0)
+            MessageBox.Show(this, "App lock is on.\r\n\r\nRecovery code (shown once, write it down):\r\n" + code + "\r\n\r\nIt is stored only as a hash and cannot be shown again.", "JARVIS — app lock", MessageBoxButtons.OK, MessageBoxIcon.Information);
+        _chat.AddSystemNote("App lock is on. The recovery code was shown once; it is not saved in clear.");
+        _activity.Add("lock", "App lock enabled.");
+        SetStatus("App lock is on. JARVIS will ask for the password on the next start.");
+    }
+
+    private async Task DisableAppLockAsync()
+    {
+        if (!_runtime.Features.IsEnabled("H7"))
+        {
+            _chat.AddSystemNote("The app lock (H7) is switched off.");
+            return;
+        }
+        string? password = LockDialog.AskPassword("Turn off app lock", "Enter your current password.");
+        if (password is null) return;
+        await _runtime.Bridge.CallAsync("lock.disable", new Dictionary<string, object?> { ["password"] = password }, TimeSpan.FromSeconds(30));
+        _chat.AddSystemNote("App lock is off. The saved password and recovery code were removed.");
+        _activity.Add("lock", "App lock disabled.");
+        SetStatus("App lock is off.");
     }
 
     private async Task PhoneCompanionAsync(bool start)

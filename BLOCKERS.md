@@ -17,7 +17,8 @@ proceeds. Nothing in this file is claimed as working.
   ClipCursor, foreground window, GDI screenshot. Cannot run here.
 - **Windows credential protection** (`connectors/secrets.py`): DPAPI path is Windows-only;
   only the 0600 file fallback is exercised here.
-- **Windows-specific items still to build later**: Windows Hello / face lock (H7), code
+- **Windows-specific items still to build later**: Windows Hello / face sign-in (H7 gap:
+  only a local password and recovery code exist; no re-lock on resume or idle timeout), code
   signing with a real certificate (J2: `windows/sign.ps1` is ready but no certificate exists
   here and the script was never run), worker Windows session or VM (A8), Recycle Bin delete
   API (A5), UI Automation (A2). The hardware monitor (I1/I2) is built with Windows ctypes,
@@ -27,8 +28,12 @@ proceeds. Nothing in this file is claimed as working.
 - **Group K UI and events**: the command palette and its Ctrl+Shift+Space hotkey (K1), the
   scheduler thread and due-task flow to Chef (K4), briefing/health output in Chat (K5, K11)
   and the phone companion (K10) were compiled and tested in Python/C# logic only. They were
-  not viewed or run on Windows. Phone companion notes were tested over loopback HTTP, not
-  from a real phone on a LAN; the page is plain HTTP with no TLS.
+  not viewed or run on Windows. Phone companion notes were tested over loopback HTTP,   not from a real phone on a LAN; the page is plain HTTP with no TLS.
+- **Group H remainder (H6/H7)**: the excluded-app blocking, screenshot masking via GDI
+  (`PatBlt`) and process-name lookup (`QueryFullProcessImageNameW`) are only exercised as pure
+  logic here; the Windows desktop driver never ran. The `SCREEN/MIC IN USE` status label, the
+  lock/unlock dialog, recovery-code display and the app-lock start gate compiled but were not
+  viewed on Windows.
 - **Needs a cloud service**: a SaaS backend (J3) for accounts, licences, billing and sync
   was not built. JARVIS stays local-first. Auto-update with rollback (J1 gap) needs a
   release feed to download from and was not built.
@@ -79,8 +84,8 @@ proceeds. Nothing in this file is claimed as working.
 ```bash
 export PATH="$HOME/.dotnet:$PATH"        # .NET SDK 10.0.405 is installed in ~/.dotnet
 PYTHONPATH=python python3 -m compileall -q python/jarvis_ai
-PYTHONPATH=python python3 -m unittest discover -s python/tests       # 239 tests, 6 skipped
-dotnet test tests/Jarvis.Core.Tests/Jarvis.Core.Tests.csproj          # 112 tests
+PYTHONPATH=python python3 -m unittest discover -s python/tests       # 253 tests, 6 skipped
+dotnet test tests/Jarvis.Core.Tests/Jarvis.Core.Tests.csproj          # 116 tests
 dotnet build src/Jarvis.App/Jarvis.App.csproj -p:EnableWindowsTargeting=true
 dotnet build src/Jarvis.Setup/Jarvis.Setup.csproj
 ```
