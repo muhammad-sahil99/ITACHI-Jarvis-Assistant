@@ -35,6 +35,16 @@ from .plugins import (
 from .privacy import ConsentStore, PrivacyError
 from .providers import ProviderError, ProviderService
 from .benchmark import GOAL_RATE, BenchmarkError, BenchmarkRunner
+from .briefing import BriefingService
+from .business import BusinessStore
+from .documents import extract_fields, fill_form, read_pdf
+from .health import scan as health_scan
+from .inbox import InboxService
+from .meetings import MeetingStore
+from .phone import PhoneCompanion
+from .plan import dry_run as plan_dry_run
+from .scheduler import SchedulerService
+from .usage_report import TaskMetricStore, report as usage_report
 from .skills_store import (
     SkillError, delete_skill, get_skill, load_skills, record_skill, validate_name, validate_site,
 )
@@ -102,6 +112,14 @@ class Dispatcher:
             vault=self.vault, use_vault=lambda: self._features().is_enabled("H5"),
             features=lambda fid: self._features().is_enabled(fid),
         )
+        # K3-K12: plan, scheduler, briefing, inbox, business, meetings, phone, health, usage.
+        self.scheduler = SchedulerService(self.home, emit=self.emit)
+        self.business = BusinessStore(self.home)
+        self.meetings = MeetingStore(self.home)
+        self.inbox = InboxService(self.connectors, self.home)
+        self.phone = PhoneCompanion(self.home)
+        self.task_metrics = TaskMetricStore(self.home)
+        self._briefing: BriefingService | None = None
         self.started_at = time.time()
         self._routes = {
             "ping": self.ping, "system.info": self.info,
@@ -139,6 +157,27 @@ class Dispatcher:
             # J4 consent record, J6 benchmark harness.
             "privacy.status": self.privacy_status, "privacy.accept": self.privacy_accept, "privacy.withdraw": self.privacy_withdraw,
             "benchmark.run": self.benchmark_run, "benchmark.list": self.benchmark_list,
+            # K3-K12 new features: dry run, scheduler, briefing, inbox, business, documents, meetings, phone, health, usage.
+            "plan.dry_run": self.k_plan_dry_run,
+            "scheduler.list": self.k_scheduler_list, "scheduler.save_job": self.k_scheduler_save_job,
+            "scheduler.delete_job": self.k_scheduler_delete_job, "scheduler.save_trigger": self.k_scheduler_save_trigger,
+            "scheduler.delete_trigger": self.k_scheduler_delete_trigger, "scheduler.start": self.k_scheduler_start,
+            "scheduler.stop": self.k_scheduler_stop, "scheduler.status": self.k_scheduler_status,
+            "briefing.get": self.k_briefing_get,
+            "inbox.list": self.k_inbox_list, "inbox.draft": self.k_inbox_draft, "inbox.drafts": self.k_inbox_drafts,
+            "inbox.send_draft": self.k_inbox_send_draft,
+            "business.list": self.k_business_list, "business.save": self.k_business_save,
+            "business.delete": self.k_business_delete, "business.follow_ups": self.k_business_follow_ups,
+            "business.summary": self.k_business_summary,
+            "documents.read": self.k_documents_read, "documents.extract": self.k_documents_extract,
+            "documents.fill_form": self.k_documents_fill_form,
+            "meetings.list": self.k_meetings_list, "meetings.get": self.k_meetings_get,
+            "meetings.save": self.k_meetings_save, "meetings.delete": self.k_meetings_delete,
+            "meetings.actions": self.k_meetings_actions, "meetings.action_done": self.k_meetings_action_done,
+            "phone.start": self.k_phone_start, "phone.stop": self.k_phone_stop, "phone.status": self.k_phone_status,
+            "phone.inbox": self.k_phone_inbox, "phone.ack": self.k_phone_ack,
+            "health.scan": self.k_health_scan,
+            "usage.report": self.k_usage_report, "usage.record_task": self.k_usage_record_task,
             "features.get": self.features_get, "features.set": self.features_set,
             "vault.status": self.vault_status,
             "tools.list": self.tools_list,
@@ -800,6 +839,169 @@ class Dispatcher:
         runs = self._benchmark().history()
         return {"ok": True, "runs": runs, "count": len(runs), "goal_rate": GOAL_RATE}
 
+    # ---------- K3 dry run, K4 scheduler, K5 briefing, K6 inbox ----------
+    def k_plan_dry_run(self, p: dict[str, Any]) -> dict[str, Any]:
+        self._require("K3", "dry-run plan")
+        return plan_dry_run(p.get("goal"), p.get("actions"), self._known_tool_names(), p.get("delegations"))
+
+    def _known_tool_names(self) -> set[str]:
+        names: set[str] = set()
+        for value in self.tools_list({}).values():
+            if isinstance(value, list):
+                names.update(str(v) for v in value)
+            elif isinstance(value, dict):
+                for inner in value.values():
+                    if isinstance(inner, list):
+                        names.update(str(v) for v in inner)
+        return names
+
+    def k_scheduler_list(self, _p: dict[str, Any]) -> dict[str, Any]:
+        self._require("K4", "scheduler and triggers")
+        return self.scheduler.list()
+
+    def k_scheduler_save_job(self, p: dict[str, Any]) -> dict[str, Any]:
+        self._require("K4", "scheduler and triggers")
+        return self.scheduler.save_job(p.get("job") if isinstance(p.get("job"), dict) else p)
+
+    def k_scheduler_delete_job(self, p: dict[str, Any]) -> dict[str, Any]:
+        self._require("K4", "scheduler and triggers")
+        return self.scheduler.delete_job(p.get("id") or p.get("job_id"))
+
+    def k_scheduler_save_trigger(self, p: dict[str, Any]) -> dict[str, Any]:
+        self._require("K4", "scheduler and triggers")
+        return self.scheduler.save_trigger(p.get("trigger") if isinstance(p.get("trigger"), dict) else p)
+
+    def k_scheduler_delete_trigger(self, p: dict[str, Any]) -> dict[str, Any]:
+        self._require("K4", "scheduler and triggers")
+        return self.scheduler.delete_trigger(p.get("id") or p.get("trigger_id"))
+
+    def k_scheduler_start(self, p: dict[str, Any]) -> dict[str, Any]:
+        self._require("K4", "scheduler and triggers")
+        return self.scheduler.start(p.get("interval_s") or 15.0)
+
+    def k_scheduler_stop(self, _p: dict[str, Any]) -> dict[str, Any]:
+        self._require("K4", "scheduler and triggers")
+        return self.scheduler.stop()
+
+    def k_scheduler_status(self, _p: dict[str, Any]) -> dict[str, Any]:
+        self._require("K4", "scheduler and triggers")
+        return self.scheduler.status()
+
+    def k_briefing_get(self, p: dict[str, Any]) -> dict[str, Any]:
+        self._require("K5", "daily briefing and end-of-day report")
+        if self._briefing is None:
+            self._briefing = BriefingService(self.dispatch)
+        return self._briefing.get(str(p.get("kind") or "morning"))
+
+    def k_inbox_list(self, p: dict[str, Any]) -> dict[str, Any]:
+        self._require("K6", "unified inbox and draft replies")
+        return self.inbox.list(p.get("connector"), p.get("limit") if p.get("limit") is not None else 20)
+
+    def k_inbox_draft(self, p: dict[str, Any]) -> dict[str, Any]:
+        self._require("K6", "unified inbox and draft replies")
+        return self.inbox.draft(p.get("draft") if isinstance(p.get("draft"), dict) else p)
+
+    def k_inbox_drafts(self, _p: dict[str, Any]) -> dict[str, Any]:
+        self._require("K6", "unified inbox and draft replies")
+        return self.inbox.drafts()
+
+    def k_inbox_send_draft(self, p: dict[str, Any]) -> dict[str, Any]:
+        self._require("K6", "unified inbox and draft replies")
+        return self.inbox.send_draft(p.get("draft_id") or p.get("id"), p.get("confirm") is True)
+
+    # ---------- K7 business, K8 documents, K9 meetings ----------
+    def k_business_list(self, p: dict[str, Any]) -> dict[str, Any]:
+        self._require("K7", "business records")
+        return self.business.list(p.get("kind"), p.get("status") or "", p.get("limit") if p.get("limit") is not None else 100)
+
+    def k_business_save(self, p: dict[str, Any]) -> dict[str, Any]:
+        self._require("K7", "business records")
+        return self.business.save(p.get("kind"), p.get("record") if isinstance(p.get("record"), dict) else p.get("data"))
+
+    def k_business_delete(self, p: dict[str, Any]) -> dict[str, Any]:
+        self._require("K7", "business records")
+        return self.business.delete(p.get("kind"), p.get("id") or p.get("record_id"))
+
+    def k_business_follow_ups(self, p: dict[str, Any]) -> dict[str, Any]:
+        self._require("K7", "business records")
+        return self.business.follow_ups(p.get("on"))
+
+    def k_business_summary(self, _p: dict[str, Any]) -> dict[str, Any]:
+        self._require("K7", "business records")
+        return self.business.summary()
+
+    def k_documents_read(self, p: dict[str, Any]) -> dict[str, Any]:
+        self._require("K8", "PDF reading, extraction and form filling")
+        return read_pdf(p.get("path"), p.get("max_chars") if p.get("max_chars") is not None else 100000)
+
+    def k_documents_extract(self, p: dict[str, Any]) -> dict[str, Any]:
+        self._require("K8", "PDF reading, extraction and form filling")
+        text = p.get("text")
+        if text is None and p.get("path"):
+            text = read_pdf(p.get("path"), 500_000)["text"]
+        return extract_fields(text, p.get("fields"))
+
+    def k_documents_fill_form(self, p: dict[str, Any]) -> dict[str, Any]:
+        self._require("K8", "PDF reading, extraction and form filling")
+        return fill_form(p.get("path"), p.get("values"), p.get("out_path"))
+
+    def k_meetings_list(self, p: dict[str, Any]) -> dict[str, Any]:
+        self._require("K9", "meeting notes and action items")
+        return self.meetings.list(p.get("limit") if p.get("limit") is not None else 50)
+
+    def k_meetings_get(self, p: dict[str, Any]) -> dict[str, Any]:
+        self._require("K9", "meeting notes and action items")
+        return self.meetings.get(p.get("id") or p.get("meeting_id"))
+
+    def k_meetings_save(self, p: dict[str, Any]) -> dict[str, Any]:
+        self._require("K9", "meeting notes and action items")
+        return self.meetings.save(p.get("meeting") if isinstance(p.get("meeting"), dict) else p)
+
+    def k_meetings_delete(self, p: dict[str, Any]) -> dict[str, Any]:
+        self._require("K9", "meeting notes and action items")
+        return self.meetings.delete(p.get("id") or p.get("meeting_id"))
+
+    def k_meetings_actions(self, p: dict[str, Any]) -> dict[str, Any]:
+        self._require("K9", "meeting notes and action items")
+        return self.meetings.actions(p.get("status") or "open")
+
+    def k_meetings_action_done(self, p: dict[str, Any]) -> dict[str, Any]:
+        self._require("K9", "meeting notes and action items")
+        return self.meetings.action_done(p.get("meeting_id") or p.get("id"), p.get("action_id"), p.get("done", True) is True)
+
+    # ---------- K10 phone, K11 self-health, K12 usage report ----------
+    def k_phone_start(self, p: dict[str, Any]) -> dict[str, Any]:
+        self._require("K10", "phone companion")
+        return self.phone.start(p.get("port") if p.get("port") is not None else 8765, p.get("expose_lan", False))
+
+    def k_phone_stop(self, _p: dict[str, Any]) -> dict[str, Any]:
+        self._require("K10", "phone companion")
+        return self.phone.stop()
+
+    def k_phone_status(self, _p: dict[str, Any]) -> dict[str, Any]:
+        self._require("K10", "phone companion")
+        return self.phone.status()
+
+    def k_phone_inbox(self, _p: dict[str, Any]) -> dict[str, Any]:
+        self._require("K10", "phone companion")
+        return self.phone.inbox()
+
+    def k_phone_ack(self, p: dict[str, Any]) -> dict[str, Any]:
+        self._require("K10", "phone companion")
+        return self.phone.ack(p.get("ids") if isinstance(p.get("ids"), list) else [])
+
+    def k_health_scan(self, _p: dict[str, Any]) -> dict[str, Any]:
+        self._require("K11", "self-health scan")
+        return health_scan(self.dispatch, self.home)
+
+    def k_usage_report(self, _p: dict[str, Any]) -> dict[str, Any]:
+        self._require("K12", "usage report")
+        return usage_report(self.dispatch, self.home)
+
+    def k_usage_record_task(self, p: dict[str, Any]) -> dict[str, Any]:
+        self._require("K12", "usage report")
+        return self.task_metrics.record(p.get("task") if isinstance(p.get("task"), dict) else p)
+
     # ---------- switches and real tool names ----------
     def _make_feature_store(self) -> FeatureStore | None:
         return None
@@ -909,6 +1111,14 @@ class Dispatcher:
     def shutdown(self, _p: dict[str, Any]) -> dict[str, Any]:
         self._capture = None
         try:
+            self.scheduler.stop()
+        except Exception:
+            pass
+        try:
+            self.phone.stop()
+        except Exception:
+            pass
+        try:
             self.hardware.close()
         except Exception:
             pass
@@ -947,8 +1157,18 @@ def main(argv: list[str] | None = None) -> int:
         # All services keep this emitter; it forwards once the server exists.
         if server is not None:
             server.broadcast(event, data)
+        # K4 event triggers see every real bridge event.
+        try:
+            disp.scheduler.observe_event(event, data)
+        except Exception:
+            pass
 
     disp = Dispatcher(args.home, emit=emit)
+    if disp.dispatch("features.get", {})["features"].get("K4"):
+        try:
+            disp.scheduler.start()
+        except Exception:
+            pass
     server = BridgeServer(disp.dispatch, workers=8)
     server.serve_forever()
     return 0

@@ -14,8 +14,9 @@ public sealed class MainForm : Form
     private const int HTCAPTION = 2, HTCLIENT = 1, HTLEFT = 10, HTRIGHT = 11, HTTOP = 12, HTTOPLEFT = 13, HTTOPRIGHT = 14, HTBOTTOM = 15, HTBOTTOMLEFT = 16, HTBOTTOMRIGHT = 17;
 
     private const int WM_HOTKEY = 0x0312;
-    private const uint MOD_ALT = 0x0001, MOD_CONTROL = 0x0002;
+    private const uint MOD_ALT = 0x0001, MOD_CONTROL = 0x0002, MOD_SHIFT = 0x0004;
     private const int STOP_HOTKEY_ID = 0x4A56;
+    private const int PALETTE_HOTKEY_ID = 0x4A57;
 
     [DllImport("user32.dll")] private static extern bool ReleaseCapture();
     [DllImport("user32.dll")] private static extern IntPtr SendMessage(IntPtr hWnd, int msg, int wParam, IntPtr lParam);
@@ -60,6 +61,9 @@ public sealed class MainForm : Form
     private readonly GlowButton _promptCancelButton;
     private UserPromptRequest? _currentPrompt;
     private int _agentsDirty = 1;
+    private bool _paletteOpen;
+    private bool _phonePollBusy;
+    private int _uiTicks;
     private string _section = "Chat";
 
     public MainForm(AppRuntime runtime)
@@ -440,6 +444,23 @@ public sealed class MainForm : Form
         }
     }
 
+    /// <summary>K4: a due schedule or an event trigger. It goes to Activity, Chat and Chef's inbox.</summary>
+    private void OnSchedulerDue(System.Text.Json.JsonElement data)
+    {
+        string kind = data.ValueKind == System.Text.Json.JsonValueKind.Object && data.TryGetProperty("kind", out var k) && k.ValueKind == System.Text.Json.JsonValueKind.String ? k.GetString() ?? "schedule" : "schedule";
+        string name = data.ValueKind == System.Text.Json.JsonValueKind.Object && data.TryGetProperty("name", out var n) && n.ValueKind == System.Text.Json.JsonValueKind.String ? n.GetString() ?? "scheduled job" : "scheduled job";
+        string prompt = data.ValueKind == System.Text.Json.JsonValueKind.Object && data.TryGetProperty("prompt", out var p) && p.ValueKind == System.Text.Json.JsonValueKind.String ? p.GetString() ?? "" : "";
+        if (prompt.Length == 0) return;
+        _activity.Add("scheduler", "Due (" + kind + "): " + name);
+        _sounds.Play("alert");
+        _chat.AddSystemNote("Scheduled task: " + name);
+        SetStatus("Scheduled task due: " + name);
+        if (_runtime.Features.IsEnabled("K4"))
+        {
+            try { _runtime.Agents.NotifyChef("scheduler.due", "Scheduled task \"" + name + "\": " + prompt); } catch { }
+        }
+    }
+
     private async Task SpeakBroadcastAsync(string text)
     {
         string? error = await _voice.SpeakAsync(Theme.Clip(text, 1500));
@@ -477,6 +498,7 @@ public sealed class MainForm : Form
                 else if (name == "ui.open" && data.ValueKind == System.Text.Json.JsonValueKind.Object && data.TryGetProperty("view", out var view))
                     OpenPanel(view.GetString() ?? "");
                 else if (name == "hardware.alert") OnHardwareAlert(data);
+                else if (name == "scheduler.due") OnSchedulerDue(data);
                 else if (name == "hardware.alert_cleared")
                 {
                     string subject = data.ValueKind == System.Text.Json.JsonValueKind.Object && data.TryGetProperty("subject", out var subj) && subj.ValueKind == System.Text.Json.JsonValueKind.String ? subj.GetString() ?? "hardware" : "hardware";
@@ -610,6 +632,8 @@ public sealed class MainForm : Form
         if (Interlocked.Exchange(ref _agentsDirty, 0) == 1) RefreshAgents(false);
         else if (_currentApproval is null && _approvalQueue.Count == 0 && _currentPrompt is null && _promptQueue.Count == 0 &&
                  (_topStatus.Text.StartsWith("● APPROVAL", StringComparison.Ordinal) || _topStatus.Text.StartsWith("● CODE", StringComparison.Ordinal))) RefreshAgents(true);
+        // K10: every 5 seconds, collect notes left by the paired phone and give them to Chef.
+        if (++_uiTicks >= 10) { _uiTicks = 0; if (!_phonePollBusy && _runtime.Features.IsEnabled("K10")) _ = PollPhoneInboxAsync(); }
     }
 
     private void RefreshAgents(bool force)
@@ -634,12 +658,160 @@ public sealed class MainForm : Form
     {
         base.OnHandleCreated(e);
         try { RegisterHotKey(Handle, STOP_HOTKEY_ID, MOD_CONTROL | MOD_ALT, (uint)Keys.S); } catch { }
+        // K1: Ctrl+Shift+Space opens the command palette while JARVIS runs.
+        if (_runtime.Features.IsEnabled("K1"))
+        {
+            try { RegisterHotKey(Handle, PALETTE_HOTKEY_ID, MOD_CONTROL | MOD_SHIFT, (uint)Keys.Space); } catch { }
+        }
     }
 
     protected override void OnHandleDestroyed(EventArgs e)
     {
         try { UnregisterHotKey(Handle, STOP_HOTKEY_ID); } catch { }
+        try { UnregisterHotKey(Handle, PALETTE_HOTKEY_ID); } catch { }
         base.OnHandleDestroyed(e);
+    }
+
+    // ---------- K1 command palette ----------
+    private void OpenCommandPalette()
+    {
+        if (IsDisposed || _paletteOpen) return;
+        if (!_runtime.Features.IsEnabled("K1"))
+        {
+            SetStatus("The command palette (K1) is switched off.");
+            return;
+        }
+        _paletteOpen = true;
+        try
+        {
+            using var palette = new CommandPalette();
+            if (palette.ShowDialog(this) == DialogResult.OK && palette.Chosen is not null) RunPaletteCommand(palette.Chosen);
+        }
+        finally { _paletteOpen = false; }
+    }
+
+    private async void RunPaletteCommand(Jarvis.Core.Features.PaletteCommand command)
+    {
+        try
+        {
+            switch (command.Kind)
+            {
+                case Jarvis.Core.Features.PaletteActionKind.Navigate:
+                    SelectSection(command.Argument);
+                    SetStatus("Opened the " + command.Argument + " panel.");
+                    break;
+                case Jarvis.Core.Features.PaletteActionKind.Stop:
+                    if (!_stopped) await StopNowAsync();
+                    break;
+                case Jarvis.Core.Features.PaletteActionKind.Resume:
+                    if (_stopped) await ToggleStopAsync();
+                    break;
+                case Jarvis.Core.Features.PaletteActionKind.Briefing:
+                    await ShowBriefingAsync(command.Argument);
+                    break;
+                case Jarvis.Core.Features.PaletteActionKind.HealthScan:
+                    await ShowHealthScanAsync();
+                    break;
+                case Jarvis.Core.Features.PaletteActionKind.PhoneStart:
+                    await PhoneCompanionAsync(true);
+                    break;
+                case Jarvis.Core.Features.PaletteActionKind.PhoneStop:
+                    await PhoneCompanionAsync(false);
+                    break;
+            }
+        }
+        catch (Exception e)
+        {
+            _activity.Add("error", command.Title + " failed: " + e.Message);
+            SetStatus(command.Title + " failed: " + e.Message);
+        }
+    }
+
+    private async Task ShowBriefingAsync(string kind)
+    {
+        if (!_runtime.Features.IsEnabled("K5"))
+        {
+            _chat.AddSystemNote("The briefing (K5) is switched off.");
+            return;
+        }
+        var data = await _runtime.Bridge.CallAsync("briefing.get", new Dictionary<string, object?> { ["kind"] = kind }, TimeSpan.FromSeconds(30));
+        string title = data.ValueKind == System.Text.Json.JsonValueKind.Object && data.TryGetProperty("title", out var t) && t.ValueKind == System.Text.Json.JsonValueKind.String ? t.GetString() ?? "Briefing" : "Briefing";
+        string text = data.ValueKind == System.Text.Json.JsonValueKind.Object && data.TryGetProperty("text", out var x) && x.ValueKind == System.Text.Json.JsonValueKind.String ? x.GetString() ?? "" : "";
+        _chat.AddSystemNote(text.Length > 0 ? text : title);
+        _activity.Add("briefing", title);
+        SetStatus(title + " is in Chat.");
+    }
+
+    private async Task ShowHealthScanAsync()
+    {
+        if (!_runtime.Features.IsEnabled("K11"))
+        {
+            _chat.AddSystemNote("The self-health scan (K11) is switched off.");
+            return;
+        }
+        var data = await _runtime.Bridge.CallAsync("health.scan", null, TimeSpan.FromSeconds(30));
+        var lines = new List<string>();
+        if (data.ValueKind == System.Text.Json.JsonValueKind.Object)
+        {
+            if (data.TryGetProperty("counts", out var counts) && counts.ValueKind == System.Text.Json.JsonValueKind.Object)
+                lines.Add("Health scan: " + counts.GetRawText());
+            if (data.TryGetProperty("fixes", out var fixes) && fixes.ValueKind == System.Text.Json.JsonValueKind.Array)
+                foreach (var fix in fixes.EnumerateArray())
+                    if (fix.ValueKind == System.Text.Json.JsonValueKind.Object && fix.TryGetProperty("proposal", out var p) && p.ValueKind == System.Text.Json.JsonValueKind.String)
+                        lines.Add("- " + p.GetString());
+            if (lines.Count <= 1) lines.Add("No fixes were proposed.");
+        }
+        _chat.AddSystemNote(string.Join("\r\n", lines));
+        _activity.Add("health", "Self-health scan finished.");
+        SetStatus("Self-health scan finished. Results are in Chat.");
+    }
+
+    private async Task PhoneCompanionAsync(bool start)
+    {
+        if (!_runtime.Features.IsEnabled("K10"))
+        {
+            _chat.AddSystemNote("The phone companion (K10) is switched off.");
+            return;
+        }
+        var parameters = start ? new Dictionary<string, object?> { ["port"] = 8765, ["expose_lan"] = true } : null;
+        var data = await _runtime.Bridge.CallAsync(start ? "phone.start" : "phone.stop", parameters, TimeSpan.FromSeconds(15));
+        string message;
+        if (start)
+        {
+            string url = data.TryGetProperty("lan_url", out var u) && u.ValueKind == System.Text.Json.JsonValueKind.String && (u.GetString() ?? "").Length > 0 ? u.GetString()! : (data.TryGetProperty("url", out var lu) ? lu.GetString() ?? "" : "");
+            string code = data.TryGetProperty("pairing_code", out var c) ? c.GetString() ?? "" : "";
+            message = "Phone companion is on. Open " + url + " on your phone and enter the pairing code: " + code + ". Plain HTTP on your local network only.";
+        }
+        else message = "Phone companion is stopped.";
+        _chat.AddSystemNote(message);
+        _activity.Add("phone", message);
+        SetStatus(start ? "Phone companion started." : "Phone companion stopped.");
+    }
+
+    private async Task PollPhoneInboxAsync()
+    {
+        if (_phonePollBusy || IsDisposed || !_runtime.Features.IsEnabled("K10")) return;
+        _phonePollBusy = true;
+        try
+        {
+            var data = await _runtime.Bridge.CallAsync("phone.inbox", null, TimeSpan.FromSeconds(5));
+            if (data.ValueKind != System.Text.Json.JsonValueKind.Object || !data.TryGetProperty("notes", out var notes) || notes.ValueKind != System.Text.Json.JsonValueKind.Array) return;
+            var ids = new List<string>();
+            foreach (var note in notes.EnumerateArray())
+            {
+                if (note.ValueKind != System.Text.Json.JsonValueKind.Object) continue;
+                string id = note.TryGetProperty("id", out var i) ? i.GetString() ?? "" : "";
+                string text = note.TryGetProperty("text", out var tx) ? tx.GetString() ?? "" : "";
+                if (id.Length > 0) ids.Add(id);
+                if (text.Length == 0) continue;
+                _activity.Add("phone", "Phone note: " + text);
+                _chat.AddSystemNote("Phone note: " + text);
+                _runtime.Agents.NotifyChef("phone.note", "Phone companion note from the user: " + text);
+            }
+            if (ids.Count > 0) await _runtime.Bridge.CallAsync("phone.ack", new Dictionary<string, object?> { ["ids"] = ids }, TimeSpan.FromSeconds(5));
+        }
+        catch { /* the companion may be stopped or the feature off */ }
+        finally { _phonePollBusy = false; }
     }
 
     private async Task StopNowAsync()
@@ -675,6 +847,11 @@ public sealed class MainForm : Form
         if (m.Msg == WM_HOTKEY && (int)m.WParam == STOP_HOTKEY_ID)
         {
             _ = StopNowAsync();
+            return;
+        }
+        if (m.Msg == WM_HOTKEY && (int)m.WParam == PALETTE_HOTKEY_ID)
+        {
+            OpenCommandPalette();
             return;
         }
         if (m.Msg != WM_NCHITTEST || WindowState != FormWindowState.Normal || (int)m.Result != HTCLIENT) return;

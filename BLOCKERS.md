@@ -24,6 +24,11 @@ proceeds. Nothing in this file is claimed as working.
   registry and WMI branches, but those branches and live fan/voltage/temperature/GPU readings
   cannot run here; the Linux hwmon/thermal and live resource paths are tested. The installer
   (J1) and the first-run consent dialog (J4) need a Windows desktop and were not viewed.
+- **Group K UI and events**: the command palette and its Ctrl+Shift+Space hotkey (K1), the
+  scheduler thread and due-task flow to Chef (K4), briefing/health output in Chat (K5, K11)
+  and the phone companion (K10) were compiled and tested in Python/C# logic only. They were
+  not viewed or run on Windows. Phone companion notes were tested over loopback HTTP, not
+  from a real phone on a LAN; the page is plain HTTP with no TLS.
 - **Needs a cloud service**: a SaaS backend (J3) for accounts, licences, billing and sync
   was not built. JARVIS stays local-first. Auto-update with rollback (J1 gap) needs a
   release feed to download from and was not built.
@@ -49,6 +54,11 @@ proceeds. Nothing in this file is claimed as working.
 
 - Any live model call (D1–D4, C1 real-LLM behaviour): no provider key, no freellmapi URL/key.
   All provider tests use a fake HTTP transport.
+- Unified inbox and draft reply sends (K6) need connected Gmail or Outlook accounts; tests use
+  a fake connector. Business data (K7), meetings (K9), schedules (K4) and task usage records
+  (K12) are tested with local fixtures only. PDF reading/form filling (K8) is tested on
+  simple generated PDFs; OCR for scans is not built, and encrypted or compressed-object-stream
+  PDFs are refused.
 - Connector API tokens and test accounts: Slack, Notion, Linear, Trello, Telegram Bot (G2, G3).
 - Any other connector to be added later (G1–G3) and the official WhatsApp Business Platform
   (G4) need business accounts, OAuth apps and review by those providers.
@@ -69,8 +79,8 @@ proceeds. Nothing in this file is claimed as working.
 ```bash
 export PATH="$HOME/.dotnet:$PATH"        # .NET SDK 10.0.405 is installed in ~/.dotnet
 PYTHONPATH=python python3 -m compileall -q python/jarvis_ai
-PYTHONPATH=python python3 -m unittest discover -s python/tests       # 44 tests
-dotnet test tests/Jarvis.Core.Tests/Jarvis.Core.Tests.csproj          # 17 tests
+PYTHONPATH=python python3 -m unittest discover -s python/tests       # 239 tests, 6 skipped
+dotnet test tests/Jarvis.Core.Tests/Jarvis.Core.Tests.csproj          # 112 tests
 dotnet build src/Jarvis.App/Jarvis.App.csproj -p:EnableWindowsTargeting=true
 dotnet build src/Jarvis.Setup/Jarvis.Setup.csproj
 ```
