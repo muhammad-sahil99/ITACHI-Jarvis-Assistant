@@ -81,8 +81,10 @@ public sealed class AppRuntime : IAsyncDisposable
             var harness = new TaskHarness(new BridgeActionGateway(bridge, memory), approvals, leases, ledger, prompts, features);
             var permissions = new RolePermissionStore(Path.Combine(home, "permissions.json"));
             var brain = new LlmAgentBrain(new BridgeAiChat(bridge), features: features, permissions: role => features.IsEnabled("F4") ? permissions.EffectiveFor(role) : AgentRoster.PermissionsFor(role));
+            var checkpoints = new TaskCheckpointStore(Path.Combine(home, "checkpoints.json"));
             var agents = new AgentTeamSystem(brain, harness, memory, Path.Combine(home, "logs", "agents.jsonl"), features: features,
-                permissionLookup: profile => features.IsEnabled("F4") && permissions.Overrides.ContainsKey(profile.Role) ? permissions.EffectiveFor(profile.Role) : null);
+                permissionLookup: profile => features.IsEnabled("F4") && permissions.Overrides.ContainsKey(profile.Role) ? permissions.EffectiveFor(profile.Role) : null,
+                checkpoints: checkpoints);
             return new AppRuntime(home, pythonDir, pythonExe, bridge, memory, leases, approvals, prompts, features, permissions, harness, brain, agents);
         }
         catch

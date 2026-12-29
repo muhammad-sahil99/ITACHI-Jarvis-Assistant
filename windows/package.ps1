@@ -117,7 +117,7 @@ if ($LASTEXITCODE -or -not (Test-Path (Join-Path $stage 'Jarvis.exe'))) { throw 
 # ---------- docs and notices ----------
 $docs = Join-Path $stage 'docs'
 New-Item -ItemType Directory -Force $docs | Out-Null
-foreach ($f in 'README.md', 'NOTICE.md', 'THIRD_PARTY_NOTICES.md') {
+foreach ($f in 'README.md', 'NOTICE.md', 'THIRD_PARTY_NOTICES.md', 'PRIVACY.md', 'TERMS.md') {
     $path = Join-Path $root $f
     if (Test-Path $path) { Copy-Item $path $stage }
 }
@@ -153,3 +153,4 @@ Remove-Item -Force $zip
 $installedMb = ((Get-ChildItem -Recurse $stage -File | Measure-Object Length -Sum).Sum / 1MB)
 "{0}  ({1:0} MB installer, {2:0} MB installed)" -f $exe, ((Get-Item $exe).Length / 1MB), $installedMb
 if ($SkipBrowser) { Write-Warning 'Built without bundled Chromium (-SkipBrowser).' }
+Write-Host 'The installer is not signed. To sign it with your own code-signing certificate, set the JARVIS_SIGN_* variables and run windows\sign.ps1.'

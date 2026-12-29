@@ -18,10 +18,15 @@ proceeds. Nothing in this file is claimed as working.
 - **Windows credential protection** (`connectors/secrets.py`): DPAPI path is Windows-only;
   only the 0600 file fallback is exercised here.
 - **Windows-specific items still to build later**: Windows Hello / face lock (H7), code
-  signing (J2), worker Windows session or VM (A8), Recycle Bin delete API (A5), UI Automation
-  (A2). The hardware monitor (I1/I2) is built with Windows ctypes, registry and WMI branches,
-  but those branches and live fan/voltage/temperature/GPU readings cannot run here; the
-  Linux hwmon/thermal and live resource paths are tested.
+  signing with a real certificate (J2: `windows/sign.ps1` is ready but no certificate exists
+  here and the script was never run), worker Windows session or VM (A8), Recycle Bin delete
+  API (A5), UI Automation (A2). The hardware monitor (I1/I2) is built with Windows ctypes,
+  registry and WMI branches, but those branches and live fan/voltage/temperature/GPU readings
+  cannot run here; the Linux hwmon/thermal and live resource paths are tested. The installer
+  (J1) and the first-run consent dialog (J4) need a Windows desktop and were not viewed.
+- **Needs a cloud service**: a SaaS backend (J3) for accounts, licences, billing and sync
+  was not built. JARVIS stays local-first. Auto-update with rollback (J1 gap) needs a
+  release feed to download from and was not built.
 
 ## 2. Needs a real desktop session, audio and display
 

@@ -32,7 +32,9 @@ from .plugins import (
     PluginActionError, create_plugin, get_plugin, install_plugin, list_plugins, rollback_plugin,
     run_plugin, sdk_docs, test_plugin,
 )
+from .privacy import ConsentStore, PrivacyError
 from .providers import ProviderError, ProviderService
+from .benchmark import GOAL_RATE, BenchmarkError, BenchmarkRunner
 from .skills_store import (
     SkillError, delete_skill, get_skill, load_skills, record_skill, validate_name, validate_site,
 )
@@ -90,6 +92,9 @@ class Dispatcher:
         self.holo = HoloStore()
         # I1/I2: hardware reader, alert rules and the optional monitor thread.
         self.hardware = HardwareService(self.home, features=lambda fid: self._features().is_enabled(fid), emit=self.emit)
+        # J4 privacy consent record; J6 benchmark runner is created on first use.
+        self.privacy = ConsentStore(self.home)
+        self._benchmark_runner: BenchmarkRunner | None = None
         self._api: LocalApiServer | None = None
         self.voice = VoiceService(openai_key, self.home, transport=transport, keys_getter=openai_keys, features=lambda fid: self._features().is_enabled(fid))
         self.connectors = ConnectorRegistry(
@@ -131,6 +136,9 @@ class Dispatcher:
             "ui.views": self.ui_views, "ui.open": self.ui_open, "sandbox.status": self.sandbox_status_route,
             "hardware.status": self.hardware_status, "hardware.rules": self.hardware_rules,
             "hardware.monitor": self.hardware_monitor,
+            # J4 consent record, J6 benchmark harness.
+            "privacy.status": self.privacy_status, "privacy.accept": self.privacy_accept, "privacy.withdraw": self.privacy_withdraw,
+            "benchmark.run": self.benchmark_run, "benchmark.list": self.benchmark_list,
             "features.get": self.features_get, "features.set": self.features_set,
             "vault.status": self.vault_status,
             "tools.list": self.tools_list,
@@ -176,7 +184,7 @@ class Dispatcher:
             raise BridgeError(exc.code, exc.message) from exc
         except (SkillError, FixError, PluginActionError, McpError, LocalApiError) as exc:
             raise BridgeError(exc.code, exc.message) from exc
-        except (HoloError, ControlError, HardwareError) as exc:
+        except (HoloError, ControlError, HardwareError, PrivacyError, BenchmarkError) as exc:
             raise BridgeError("bad_request", str(exc)) from exc
         except VoiceError as exc:
             raise BridgeError(exc.code, exc.message) from exc
@@ -764,6 +772,33 @@ class Dispatcher:
         else:
             state = self.hardware.stop_monitor()
         return {"ok": True, "monitor": state}
+
+    # ---------- J4 privacy consent, J6 benchmark ----------
+    def privacy_status(self, _p: dict[str, Any]) -> dict[str, Any]:
+        return {"ok": True, **self.privacy.status(), "enabled": self._features().is_enabled("J4")}
+
+    def privacy_accept(self, p: dict[str, Any]) -> dict[str, Any]:
+        self._require("J4", "privacy consent")
+        name = p.get("name") if isinstance(p.get("name"), str) else ""
+        return {"ok": True, **self.privacy.accept(name)}
+
+    def privacy_withdraw(self, _p: dict[str, Any]) -> dict[str, Any]:
+        self._require("J4", "privacy consent")
+        return {"ok": True, **self.privacy.withdraw()}
+
+    def _benchmark(self) -> BenchmarkRunner:
+        if self._benchmark_runner is None:
+            self._benchmark_runner = BenchmarkRunner(self.dispatch, home=self.home)
+        return self._benchmark_runner
+
+    def benchmark_run(self, _p: dict[str, Any]) -> dict[str, Any]:
+        self._require("J6", "benchmark")
+        return self._benchmark().run()
+
+    def benchmark_list(self, _p: dict[str, Any]) -> dict[str, Any]:
+        self._require("J6", "benchmark")
+        runs = self._benchmark().history()
+        return {"ok": True, "runs": runs, "count": len(runs), "goal_rate": GOAL_RATE}
 
     # ---------- switches and real tool names ----------
     def _make_feature_store(self) -> FeatureStore | None:

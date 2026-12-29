@@ -82,7 +82,7 @@ internal sealed class ChatView : UserControl
         _input.BackColor = Theme.PanelAlt;
         _input.ForeColor = Theme.Text;
         _input.Font = Theme.Base;
-        _input.PlaceholderText = "Message the Chef…";
+        _input.PlaceholderText = "Message the Chef…  (/resume <id>, /checkpoints)";
         _input.Margin = new Padding(4, 2, 8, 2);
         _input.KeyDown += async (_, e) => { if (e.Control && e.KeyCode == Keys.Enter) { e.SuppressKeyPress = true; await SendAsync(); } };
         _send = new GlowButton("SEND  ↵", ButtonKind.Primary, 96) { Dock = DockStyle.Fill, Margin = new Padding(0, 0, 0, 0) };
@@ -241,14 +241,50 @@ internal sealed class ChatView : UserControl
         SetBusy(true, "Chef is thinking…");
         try
         {
-            string reply = await _runtime.Agents.AskChefAsync(text, "main");
-            if (!string.IsNullOrWhiteSpace(reply))
+            if (text.Equals("/checkpoints", StringComparison.OrdinalIgnoreCase) || text.StartsWith("/checkpoints ", StringComparison.OrdinalIgnoreCase))
             {
-                Append("CHEF", reply);
-                _log("chef", reply);
-                // F1: voice-by-default. The reply is always shown as text too.
-                if (_voice.AutoSpeak && _voice.Enabled) _ = SpeakReplyAsync(reply);
+                // J5: local list of saved task checkpoints; no model call.
+                if (!_runtime.Features.IsEnabled("J5")) Append("SYSTEM", "Task checkpoints are off (J5 switch).");
+                else
+                {
+                    var items = _runtime.Agents.GetCheckpoints();
+                    if (items.Count == 0) Append("SYSTEM", "No saved task checkpoints yet.");
+                    else Append("SYSTEM", "Saved task checkpoints: " + string.Join(" | ", items.Select(c => $"{c.Id} [{c.Status}] {c.Goal} ({c.Steps.Count} verified steps)")));
+                }
             }
+            else if (text.Equals("/resume", StringComparison.OrdinalIgnoreCase) || text.StartsWith("/resume ", StringComparison.OrdinalIgnoreCase))
+            {
+                // J5: continue an unfinished task from its last verified step.
+                string id = text.Length > 7 ? text[7..].Trim() : "";
+                string reply = await _runtime.Agents.ResumeCheckpointAsync(id.Length == 0 ? null : id);
+                if (!string.IsNullOrWhiteSpace(reply))
+                {
+                    Append("CHEF", reply);
+                    _log("chef", reply);
+                    if (_voice.AutoSpeak && _voice.Enabled) _ = SpeakReplyAsync(reply);
+                }
+            }
+            else
+            {
+                string reply = await _runtime.Agents.AskChefAsync(text, "main");
+                if (!string.IsNullOrWhiteSpace(reply))
+                {
+                    Append("CHEF", reply);
+                    _log("chef", reply);
+                    // F1: voice-by-default. The reply is always shown as text too.
+                    if (_voice.AutoSpeak && _voice.Enabled) _ = SpeakReplyAsync(reply);
+                }
+            }
+        }
+        catch (KeyNotFoundException e)
+        {
+            Append("SYSTEM", "Resume failed: " + e.Message);
+            _log("error", e.Message);
+        }
+        catch (InvalidOperationException e)
+        {
+            Append("SYSTEM", "Resume failed: " + e.Message);
+            _log("error", e.Message);
         }
         catch (BridgeException e)
         {

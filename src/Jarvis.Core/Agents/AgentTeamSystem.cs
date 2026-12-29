@@ -27,17 +27,20 @@ public sealed class AgentTeamSystem : IAsyncDisposable
     public IAgentBrain Brain { get; }
     public TaskHarness Harness { get; }
     public MemoryStore Memory { get; }
+    /// <summary>J5: saved task checkpoints (optional).</summary>
+    public TaskCheckpointStore? Checkpoints { get; }
 
     public event Action<AgentSnapshot>? AgentUpdated;
     public event Action<string>? UserFacing;
 
     public AgentTeamSystem(IAgentBrain brain, TaskHarness harness, MemoryStore memory, string? eventLogPath = null,
         IReadOnlyDictionary<string, AgentPermissions>? permissions = null, FeatureFlags? features = null,
-        Func<AgentProfile, AgentPermissions?>? permissionLookup = null)
+        Func<AgentProfile, AgentPermissions?>? permissionLookup = null, TaskCheckpointStore? checkpoints = null)
     {
         Brain = brain;
         Harness = harness;
         Memory = memory;
+        Checkpoints = checkpoints;
         _logPath = eventLogPath;
         // C2: optional per-name or per-role permission overrides on top of the role defaults.
         _permissionOverrides = permissions ?? new Dictionary<string, AgentPermissions>(StringComparer.OrdinalIgnoreCase);
@@ -65,6 +68,43 @@ public sealed class AgentTeamSystem : IAsyncDisposable
         var reply = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
         chef.Send(new AgentEnvelope(new AgentMessage { From = "User", To = "Chef", Kind = "user.message", TaskId = taskId, Payload = payload, ReplyTo = "User" }, reply));
         return reply.Task.WaitAsync(ct);
+    }
+
+    /// <summary>J5: saved checkpoints, newest first. Empty when the switch is off or no store is attached.</summary>
+    public IReadOnlyList<TaskCheckpoint> GetCheckpoints()
+    {
+        if (!FeatureOn("J5") || Checkpoints is null) return Array.Empty<TaskCheckpoint>();
+        return Checkpoints.List();
+    }
+
+    /// <summary>J5: continue an unfinished task from the last verified step. Without an id the newest unfinished task is used.</summary>
+    public async Task<string> ResumeCheckpointAsync(string? id = null, CancellationToken ct = default)
+    {
+        if (!FeatureOn("J5")) throw new InvalidOperationException("The J5 checkpoint switch is off.");
+        var store = Checkpoints ?? throw new InvalidOperationException("No checkpoint store is available.");
+        var cp = string.IsNullOrWhiteSpace(id) ? store.LatestUnfinished() : store.Get(id.Trim());
+        if (cp is null) throw new KeyNotFoundException(string.IsNullOrWhiteSpace(id) ? "There is no unfinished task to resume." : $"No checkpoint with id '{id}' was found.");
+        if (string.Equals(cp.Status, "completed", StringComparison.OrdinalIgnoreCase)) throw new InvalidOperationException($"Checkpoint {cp.Id} is already completed.");
+        var lines = new List<string> { $"Resume checkpoint {cp.Id} from the last verified step.", "Goal: " + cp.Goal };
+        if (cp.Steps.Count == 0) lines.Add("No step has been verified yet.");
+        else
+        {
+            lines.Add("Steps already verified (do not repeat these):");
+            for (int i = 0; i < cp.Steps.Count; i++)
+                lines.Add($"{i + 1}. {cp.Steps[i].Method} {cp.Steps[i].Target} - {cp.Steps[i].Detail}".Trim());
+        }
+        if (!string.IsNullOrWhiteSpace(cp.Note)) lines.Add("Where it stopped: " + cp.Note);
+        lines.Add("Continue with the next step and finish the task.");
+        string text = string.Join("\n", lines);
+        var chef = _agents["Chef"];
+        string taskId = "resume-" + Guid.NewGuid().ToString("N")[..8];
+        var payload = ToElement(new Dictionary<string, object?>
+        {
+            ["text"] = text, ["session"] = string.IsNullOrWhiteSpace(cp.Session) ? "main" : cp.Session, ["checkpoint_id"] = cp.Id,
+        });
+        var reply = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        chef.Send(new AgentEnvelope(new AgentMessage { From = "User", To = "Chef", Kind = "user.message", TaskId = taskId, Payload = payload, ReplyTo = "User" }, reply));
+        return await reply.Task.WaitAsync(ct).ConfigureAwait(false);
     }
 
     public AgentSnapshot InspectAgent(string name) => GetActor(name).Snapshot();
@@ -637,6 +677,8 @@ public sealed class AgentTeamSystem : IAsyncDisposable
             AgentEnvelope? userEnv = null;
             string? userText = null;
             string? replyText = null;
+            TaskCheckpoint? checkpoint = null;
+            TaskCheckpointStore? checkpointStore = isChef && _system.FeatureOn("J5") ? _system.Checkpoints : null;
             foreach (var env in batch)
             {
                 var msg = env.Message;
@@ -653,6 +695,13 @@ public sealed class AgentTeamSystem : IAsyncDisposable
                     lock (_sync) { _replyTo = msg.From; _taskId = msg.TaskId ?? _taskId; _waitingOn = ""; }
                 }
                 else if (msg.Kind is "help.reply" or "resource.offer") lock (_sync) _waitingOn = "";
+            }
+
+            // J5: a resume turn carries a checkpoint id and continues from its verified steps.
+            if (checkpointStore != null && userEnv != null)
+            {
+                string? resumeId = Str(userEnv.Message.Payload, "checkpoint_id");
+                if (!string.IsNullOrWhiteSpace(resumeId)) checkpoint = checkpointStore.Get(resumeId);
             }
 
             string firstWork = batch.Count == 1 ? $"Reading {batch[0].Message.Kind} from {batch[0].Message.From}" : $"Reviewing {batch.Count} messages";
@@ -706,6 +755,17 @@ public sealed class AgentTeamSystem : IAsyncDisposable
             foreach (var memory in memories) estimatedTokens += (memory.Content?.Length ?? 0) / 4;
             bool stopped = false;
             string stopDetail = "";
+            // J5: a new Chef task with actions gets a checkpoint before the first step runs.
+            if (checkpointStore != null && checkpoint == null && userEnv != null && actions.Count > 0)
+            {
+                string goal = CleanText(userText, 500);
+                if (goal.Length == 0) goal = CleanText(query, 500);
+                checkpoint = checkpointStore.Save(new TaskCheckpoint
+                {
+                    Id = "cp-" + Guid.NewGuid().ToString("N")[..8], Goal = goal, Session = session,
+                    Status = "in_progress", CreatedAt = DateTimeOffset.UtcNow,
+                });
+            }
             foreach (var action in actions)
             {
                 ct.ThrowIfCancellationRequested();
@@ -736,6 +796,17 @@ public sealed class AgentTeamSystem : IAsyncDisposable
                 if (outcome.Verified)
                 {
                     SetLastVerified(outcome.Summary);
+                    if (checkpointStore != null && checkpoint != null)
+                    {
+                        checkpoint.Steps.Add(new CheckpointStep
+                        {
+                            Method = action.Method, Target = action.Target ?? "", Risk = action.Risk ?? "",
+                            Detail = CleanText(outcome.Summary, 400), VerifiedAt = DateTimeOffset.UtcNow,
+                        });
+                        checkpoint.Status = "in_progress";
+                        checkpoint.LastVerified = CleanText(outcome.Summary, 400);
+                        checkpoint = checkpointStore.Save(checkpoint);
+                    }
                     string? tabId = null;
                     if (outcome.Evidence.ValueKind == JsonValueKind.Object && outcome.Evidence.TryGetProperty("tab_id", out var tabEl) && tabEl.ValueKind == JsonValueKind.String)
                         tabId = tabEl.GetString();
@@ -757,6 +828,12 @@ public sealed class AgentTeamSystem : IAsyncDisposable
             {
                 // A role limit or a tool outside the role stops the turn; it is reported, not retried.
                 SetLastVerified(stopDetail);
+                if (checkpointStore != null && checkpoint != null)
+                {
+                    checkpoint.Status = "paused";
+                    checkpoint.Note = CleanText(stopDetail, 300);
+                    checkpointStore.Save(checkpoint);
+                }
                 SetState("Idle", "", false, "");
                 if (isChef)
                 {
@@ -779,6 +856,12 @@ public sealed class AgentTeamSystem : IAsyncDisposable
 
             if (blocked)
             {
+                if (checkpointStore != null && checkpoint != null)
+                {
+                    checkpoint.Status = "blocked";
+                    checkpoint.Note = CleanText(blockDetail, 300);
+                    checkpointStore.Save(checkpoint);
+                }
                 if (isChef)
                 {
                     string lead = lastOutcome?.VerifyState == VerificationState.Unknown ? "I could not confirm that result. " : "I could not finish that safely. ";
@@ -835,6 +918,12 @@ public sealed class AgentTeamSystem : IAsyncDisposable
                     else replyText = string.IsNullOrWhiteSpace(decision.Say) ? finalText : decision.Say.Trim();
                     await _system.Memory.AddShortTermAsync(session, "private", Name, "assistant", finalText, ct).ConfigureAwait(false);
                     await RememberResultAsync(session, finalText, ct).ConfigureAwait(false);
+                    if (checkpointStore != null && checkpoint != null)
+                    {
+                        checkpoint.Status = "completed";
+                        checkpoint.Note = "";
+                        checkpointStore.Save(checkpoint);
+                    }
                 }
                 else
                 {
@@ -870,6 +959,12 @@ public sealed class AgentTeamSystem : IAsyncDisposable
                 try { await _system.Memory.AddShortTermAsync("agent:" + Name, Profile.TeamId ?? "private", Name, "assistant", turnSummary, ct).ConfigureAwait(false); } catch { }
             }
             if (replyText != null) userEnv?.Reply?.TrySetResult(replyText);
+        }
+
+        private static string CleanText(string? text, int max)
+        {
+            string clean = (text ?? "").Replace("\r", " ").Replace("\n", " ").Trim();
+            return clean.Length > max ? clean[..max] : clean;
         }
 
         private static long EstimateTokens(PlannedAction action, ActionOutcome outcome)

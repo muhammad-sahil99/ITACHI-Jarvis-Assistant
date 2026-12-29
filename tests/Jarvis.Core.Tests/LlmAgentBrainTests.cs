@@ -107,6 +107,9 @@ public class LlmAgentBrainTests
         Assert.True(features.GetProperty("features").GetProperty("F3").GetBoolean()); // F group built
         Assert.True(features.GetProperty("features").GetProperty("I1").GetBoolean()); // I group built
         Assert.True(features.GetProperty("features").GetProperty("I2").GetBoolean());
+        Assert.True(features.GetProperty("features").GetProperty("J4").GetBoolean()); // J group built (J4, J5, J6)
+        Assert.True(features.GetProperty("features").GetProperty("J5").GetBoolean());
+        Assert.True(features.GetProperty("features").GetProperty("J6").GetBoolean());
         // I1/I2: the real hardware route answers with this machine's readings and rule state.
         var hardware = await bridge.CallAsync("hardware.status");
         Assert.True(hardware.GetProperty("ok").GetBoolean());

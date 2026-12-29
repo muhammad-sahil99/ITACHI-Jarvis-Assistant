@@ -223,12 +223,12 @@ No requirement is fully BLOCKED; the Linux-only limits are listed in `BLOCKERS.m
 
 | ID | Status | Evidence and gap |
 | --- | --- | --- |
-| J1 | PARTIAL | `src/Jarvis.Setup/Setup.cs` installer/uninstaller (per-user, `installed.txt`, shortcuts, Apps & features, silent flags, `/ALL`), `windows/package.ps1` (embedded Python, Playwright, Chromium, self-contained `Jarvis.exe`), C# 5 compile check passes. Gap: never built or run on Windows; no auto-update or rollback code. |
-| J2 | MISSING | No code signing; README says the installer is unsigned. |
-| J3 | MISSING | No SaaS backend (accounts, licences, billing, sync). Local-first only. |
-| J4 | MISSING | No privacy policy, usage terms or consent screens (`NOTICE.md` is third-party attribution only). |
-| J5 | MISSING | No task checkpoint store or resume-from-last-verified-step. WhatsApp messages mention a checkpoint but none is stored. |
-| J6 | MISSING | No benchmark harness or completion-rate measurement. |
+| J1 | PARTIAL | `src/Jarvis.Setup/Setup.cs` installer/uninstaller (per-user, `installed.txt`, shortcuts, Apps & features, silent flags, `/ALL`), `windows/package.ps1` (embedded Python, Playwright, Chromium, self-contained `Jarvis.exe`, now also copies `PRIVACY.md` and `TERMS.md` and warns that the build is unsigned), C# 5 compile check passes. Gap: never built or run on Windows; no auto-update or rollback code. |
+| J2 | PARTIAL | `windows/sign.ps1`: real Authenticode signing with Windows SDK `signtool.exe` (`sign /fd SHA256 /tr <timestamp> /td SHA256`, then `verify /pa /v`); certificate from `JARVIS_SIGN_CERT` + `JARVIS_SIGN_PASSWORD`, `JARVIS_SIGN_THUMB` or `JARVIS_SIGN_SUBJECT` in the environment; stops with a clear message when no certificate is set. Gap: no code-signing certificate in this workspace, so the script was never run; the installer stays unsigned until the owner buys a certificate and runs the script. |
+| J3 | MISSING | No SaaS backend (accounts, licences, billing, sync). Local-first only. A real one needs a cloud provider, accounts and payment service; it was not built. |
+| J4 | PARTIAL | `PRIVACY.md` and `TERMS.md` (version 1, marked as not legal advice; installer copies both); `privacy.py` `ConsentStore` writes `privacy.json` (accepted flag, policy version, time, name, withdraw time; atomic write, 0600); routes `privacy.status`, `privacy.accept`, `privacy.withdraw` (accept/withdraw gated by J4; an older policy version is not current); app first-run `ConsentDialog` shows both documents in tabs, keeps ACCEPT disabled until the box is ticked, and `Program.cs` reads consent back from the sidecar before opening the main window. Tests: `test_product_j.py`, `ProductTests`. Gap: the dialog was not viewed on a desktop; withdrawal is only through the route (no Control Center control); the documents need a lawyer's review before sale. |
+| J5 | PARTIAL | C# `TaskCheckpointStore` saves `checkpoints.json` (atomic write, last 50, damaged file moved aside not overwritten). In a Chef turn with actions, a checkpoint is created and a step is appended only after the action read-back passes; a failed or blocked step marks it `blocked`, a role limit marks it `paused`, a finished turn marks it `completed`. `ResumeCheckpointAsync(id?)` sends the goal, the verified steps (do not repeat) and where it stopped; without an id it takes the newest unfinished task. Chat commands `/checkpoints` and `/resume <id>`; guide line for J5; J5 switch off saves nothing and refuses resume. Tests: `ProductTests` (store, corrupt file, cap, blocked→resume→completed, resume without id, plain completion, switch off). Gap: Chat commands not viewed in the app; only Chef turns are checkpointed, not each worker task; no Control Center list panel. |
+| J6 | PARTIAL | `benchmark.py`: six real local tasks (file write + read-back, file search, terminal echo with exit code/output check, skill save + read-back, holo panel + list check, hardware read) run through the real sidecar routes and `automation.verify`; a task counts only when the read-back says verified; reports per-task status and the verified completion rate against the 70% goal (audit target). Routes `benchmark.run` / `benchmark.list` gated by J6; report saved in `benchmarks.json` (last 10 runs); CLI `python -m jarvis_ai.benchmark`. Tests: `test_product_j.py` (live run, failing read-back counts as failure, I1-off skip, below 70% goal, switch gate, history cap). Gap: measures local verified tool tasks, not model-driven end-to-end goal completion; hardware task depends on the machine; no UI button (CLI/route only). |
 
 ### K. New features
 
@@ -252,8 +252,8 @@ No requirement is fully BLOCKED; the Linux-only limits are listed in `BLOCKERS.m
 | Status | Count |
 | --- | --- |
 | DONE | 7 (C1, C4, C5, D1, G1, G2, G3) |
-| PARTIAL | 39 |
-| MISSING | 21 |
+| PARTIAL | 43 |
+| MISSING | 18 |
 | BLOCKED | 0 |
 
 ## 5. Findings from reading the code (not feature rows, but they affect the plan)
