@@ -61,6 +61,13 @@ public sealed class BridgeActionGateway : IActionGateway, ISkillSource, IFixKnow
                 bool ok = IsOk(data);
                 return new ActionResult(ok, Detail(data, ok ? $"{parts[1]} {parts[2]} completed. Waiting for read-back." : $"{parts[1]} {parts[2]} did not complete."), data, ok ? null : "connector_failed");
             }
+            if (method == "hardware.status")
+            {
+                // I2: hardware data route to Chef. The sidecar reads real sources; missing ones are reported.
+                var data = await _bridge.CallAsync("hardware.status", null, TimeSpan.FromSeconds(30), ct).ConfigureAwait(false);
+                bool ok = IsOk(data);
+                return new ActionResult(ok, ok ? "Hardware readings collected." : "Hardware readings could not be collected.", data, ok ? null : "hardware_failed");
+            }
             if (method == "ui.open" || method == "holo.show")
             {
                 // F3/F4: the sidecar checks the payload and the switch; the desktop app draws the panel.
@@ -135,6 +142,15 @@ public sealed class BridgeActionGateway : IActionGateway, ISkillSource, IFixKnow
                 bool unverifiable = data.ValueKind == JsonValueKind.Object && ((data.TryGetProperty("unverifiable", out var u) && u.ValueKind == JsonValueKind.True) || (data.TryGetProperty("raw", out var raw) && raw.ValueKind == JsonValueKind.Object && raw.TryGetProperty("unverifiable", out var ru) && ru.ValueKind == JsonValueKind.True));
                 VerificationState state = unverifiable || StateText(data) == "unknown" ? VerificationState.Unknown : (verified ? VerificationState.Verified : VerificationState.Failed);
                 return new VerificationResult(verified, Detail(data, verified ? "Read-back confirmed the result." : "Read-back did not confirm the result."), data, state);
+            }
+            if (method == "hardware.status")
+            {
+                // I1/I2: read the machine again and confirm the same platform and a good snapshot.
+                if (!execution.Ok) return VerificationResult.FailedResult("Hardware readings were not collected.");
+                var data = await _bridge.CallAsync("hardware.status", null, TimeSpan.FromSeconds(30), ct).ConfigureAwait(false);
+                bool ok = IsOk(data) && data.ValueKind == JsonValueKind.Object && data.TryGetProperty("ok", out var flag) && flag.ValueKind == JsonValueKind.True
+                    && Str(data, "platform") == Str(execution.Data, "platform");
+                return new VerificationResult(ok, ok ? "Hardware readings were read back from the sidecar." : "The second hardware read did not match.", data);
             }
             if (method == "ui.open")
             {

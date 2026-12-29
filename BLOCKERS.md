@@ -18,8 +18,10 @@ proceeds. Nothing in this file is claimed as working.
 - **Windows credential protection** (`connectors/secrets.py`): DPAPI path is Windows-only;
   only the 0600 file fallback is exercised here.
 - **Windows-specific items still to build later**: Windows Hello / face lock (H7), code
-  signing (J2), hardware sensors via WMI/EC/GPU (I1), worker Windows session or VM (A8),
-  Recycle Bin delete API (A5), UI Automation (A2).
+  signing (J2), worker Windows session or VM (A8), Recycle Bin delete API (A5), UI Automation
+  (A2). The hardware monitor (I1/I2) is built with Windows ctypes, registry and WMI branches,
+  but those branches and live fan/voltage/temperature/GPU readings cannot run here; the
+  Linux hwmon/thermal and live resource paths are tested.
 
 ## 2. Needs a real desktop session, audio and display
 

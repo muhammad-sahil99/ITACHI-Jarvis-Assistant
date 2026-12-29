@@ -23,6 +23,7 @@ from .connectors.catalog import ConnectorRegistry
 from .connectors.secrets import SecretStoreError
 from .features import FeatureError, FeatureStore
 from .fixes_store import FixError, delete_fix, find_fixes, load_fixes, record_fix
+from .hardware import HardwareError, HardwareService
 from .holo import HoloError, HoloStore
 from .local_api import LocalApiError, LocalApiServer
 from .mcp import McpError, McpManager
@@ -87,6 +88,8 @@ class Dispatcher:
         self._capture: dict[str, Any] | None = None
         self.mcp = McpManager(self.home)
         self.holo = HoloStore()
+        # I1/I2: hardware reader, alert rules and the optional monitor thread.
+        self.hardware = HardwareService(self.home, features=lambda fid: self._features().is_enabled(fid), emit=self.emit)
         self._api: LocalApiServer | None = None
         self.voice = VoiceService(openai_key, self.home, transport=transport, keys_getter=openai_keys, features=lambda fid: self._features().is_enabled(fid))
         self.connectors = ConnectorRegistry(
@@ -126,6 +129,8 @@ class Dispatcher:
             "sound.list": self.sound_list,
             "holo.show": self.holo_show, "holo.list": self.holo_list,
             "ui.views": self.ui_views, "ui.open": self.ui_open, "sandbox.status": self.sandbox_status_route,
+            "hardware.status": self.hardware_status, "hardware.rules": self.hardware_rules,
+            "hardware.monitor": self.hardware_monitor,
             "features.get": self.features_get, "features.set": self.features_set,
             "vault.status": self.vault_status,
             "tools.list": self.tools_list,
@@ -171,7 +176,7 @@ class Dispatcher:
             raise BridgeError(exc.code, exc.message) from exc
         except (SkillError, FixError, PluginActionError, McpError, LocalApiError) as exc:
             raise BridgeError(exc.code, exc.message) from exc
-        except (HoloError, ControlError) as exc:
+        except (HoloError, ControlError, HardwareError) as exc:
             raise BridgeError("bad_request", str(exc)) from exc
         except VoiceError as exc:
             raise BridgeError(exc.code, exc.message) from exc
@@ -400,6 +405,8 @@ class Dispatcher:
             return rest == "open" and features.is_enabled("F4")
         if prefix == "holo":
             return rest == "show" and features.is_enabled("F3")
+        if prefix == "hardware":
+            return rest == "status" and features.is_enabled("I2")
         return False
 
     def skills_list(self, _p: dict[str, Any]) -> dict[str, Any]:
@@ -733,6 +740,31 @@ class Dispatcher:
         self._require("F4", "Control Center")
         return {"ok": True, **sandbox_status()}
 
+    # ---------- I1 hardware monitor, I2 rule alerts ----------
+    def hardware_status(self, _p: dict[str, Any]) -> dict[str, Any]:
+        self._require("I1", "hardware monitor")
+        return self.hardware.status()
+
+    def hardware_rules(self, p: dict[str, Any]) -> dict[str, Any]:
+        self._require("I2", "hardware alerts")
+        if "patch" in p and p.get("patch") is not None:
+            rules = self.hardware.rules_set(p.get("patch"))
+        else:
+            rules = self.hardware.rules_get()
+        return {"ok": True, "rules": rules}
+
+    def hardware_monitor(self, p: dict[str, Any]) -> dict[str, Any]:
+        self._require("I1", "hardware monitor")
+        enabled = p.get("enabled")
+        if not isinstance(enabled, bool):
+            raise BridgeError("bad_request", "Parameter 'enabled' must be true or false.")
+        if enabled:
+            self._require("I2", "hardware alerts")
+            state = self.hardware.start_monitor(p.get("interval_s"))
+        else:
+            state = self.hardware.stop_monitor()
+        return {"ok": True, "monitor": state}
+
     # ---------- switches and real tool names ----------
     def _make_feature_store(self) -> FeatureStore | None:
         return None
@@ -836,10 +868,15 @@ class Dispatcher:
             "connectors": {cid: [f"connector.{cid}.{action}" for action in actions] for cid, actions in self.connectors.actions().items()},
             "memory": ["memory.remember", "memory.forget"],
             "ui": (["ui.open"] if features.is_enabled("F4") else []) + (["holo.show"] if features.is_enabled("F3") else []),
+            "hardware": ["hardware.status"] if features.is_enabled("I2") else [],
         }
 
     def shutdown(self, _p: dict[str, Any]) -> dict[str, Any]:
         self._capture = None
+        try:
+            self.hardware.close()
+        except Exception:
+            pass
         if self._api is not None:
             try:
                 self._api.stop()

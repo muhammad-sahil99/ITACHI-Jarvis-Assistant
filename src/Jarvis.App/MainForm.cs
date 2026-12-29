@@ -33,6 +33,7 @@ public sealed class MainForm : Form
     private readonly MemoriesView _memoriesView;
     private readonly SkillsView _skillsView;
     private readonly ControlCenterView _controlView;
+    private readonly HardwareView _hardwareView;
     private readonly ActivityView _activity;
     private readonly GlowButton _stopAllButton;
     private readonly SoundBank _sounds;
@@ -136,7 +137,7 @@ public sealed class MainForm : Form
         railCard.Controls.Add(railTitle);
         var sections = new (string Name, string Glyph)[]
         {
-            ("Chat", "◆"), ("Agents", "●"), ("Teams", "◌"), ("Terminal", ">_"), ("Memory", "◈"), ("Skills", "⚙"), ("Connectors", "⇄"), ("Models", "◇"), ("Usage", "▦"), ("Activity", "≡"), ("Control", "◎"),
+            ("Chat", "◆"), ("Agents", "●"), ("Teams", "◌"), ("Terminal", ">_"), ("Memory", "◈"), ("Skills", "⚙"), ("Connectors", "⇄"), ("Models", "◇"), ("Usage", "▦"), ("Activity", "≡"), ("Hardware", "▥"), ("Control", "◎"),
         };
         int y = 32;
         foreach (var (name, glyph) in sections)
@@ -245,10 +246,11 @@ public sealed class MainForm : Form
         _memoriesView = new MemoriesView(_runtime, text => _activity.Add("memory", text), SetStatus);
         _skillsView = new SkillsView(_runtime, text => _activity.Add("skills", text), SetStatus);
         _controlView = new ControlCenterView(_runtime, _activity.Add, SetStatus, OpenPanel);
+        _hardwareView = new HardwareView(_runtime, _activity.Add, SetStatus);
         foreach (var (name, view) in new (string, Control)[]
         {
             ("Chat", _chat), ("Agents", _agentsView), ("Teams", _teamsView), ("Terminal", _terminalView), ("Memory", _memoriesView), ("Skills", _skillsView),
-            ("Connectors", connectorsView), ("Models", modelsView), ("Usage", _usageView), ("Activity", _activity), ("Control", _controlView),
+            ("Connectors", connectorsView), ("Models", modelsView), ("Usage", _usageView), ("Activity", _activity), ("Hardware", _hardwareView), ("Control", _controlView),
         })
         {
             view.Dock = DockStyle.Fill;
@@ -350,6 +352,7 @@ public sealed class MainForm : Form
     {
         if (!_views.ContainsKey(section)) return;
         _section = section;
+        _hardwareView.Deactivate();
         foreach (var pair in _nav) pair.Value.Active = pair.Key == section;
         foreach (var pair in _views) pair.Value.Visible = pair.Key == section;
         _views[section].BringToFront();
@@ -360,6 +363,7 @@ public sealed class MainForm : Form
         else if (section == "Memory") _ = _memoriesView.RefreshAsync();
         else if (section == "Skills") _ = _skillsView.RefreshAsync();
         else if (section == "Control") _ = _controlView.RefreshAsync();
+        else if (section == "Hardware") _ = _hardwareView.ActivateAsync();
         else if (section == "Chat") RefreshAgents(true);
     }
 
@@ -370,7 +374,7 @@ public sealed class MainForm : Form
         {
             "chat" => "Chat", "agents" => "Agents", "teams" => "Teams", "terminal" => "Terminal",
             "memory" => "Memory", "skills" => "Skills", "connectors" => "Connectors", "models" => "Models",
-            "usage" => "Usage", "activity" => "Activity", "permissions" => "Control", "sandbox" => "Control",
+            "usage" => "Usage", "activity" => "Activity", "permissions" => "Control", "sandbox" => "Control", "hardware" => "Hardware",
             _ => "",
         };
         if (section.Length > 0 && _views.ContainsKey(section))
@@ -421,6 +425,21 @@ public sealed class MainForm : Form
 
     private void OnAgentUpdated(AgentSnapshot snapshot) => Interlocked.Exchange(ref _agentsDirty, 1);
 
+    /// <summary>I2: a rule alert from the local hardware monitor goes to the activity log, the Chat notes and Chef's inbox.</summary>
+    private void OnHardwareAlert(System.Text.Json.JsonElement data)
+    {
+        string message = data.ValueKind == System.Text.Json.JsonValueKind.Object && data.TryGetProperty("message", out var m) && m.ValueKind == System.Text.Json.JsonValueKind.String ? m.GetString() ?? "" : "Hardware rule alert.";
+        string severity = data.ValueKind == System.Text.Json.JsonValueKind.Object && data.TryGetProperty("severity", out var sev) && sev.ValueKind == System.Text.Json.JsonValueKind.String ? (sev.GetString() ?? "warning").ToUpperInvariant() : "WARNING";
+        _activity.Add("hardware", severity + ": " + message);
+        _sounds.Play("alert");
+        _chat.AddSystemNote("Hardware alert (" + severity + "): " + message);
+        SetStatus("Hardware alert: " + message);
+        if (_runtime.Features.IsEnabled("I2"))
+        {
+            try { _runtime.Agents.NotifyChef("hardware.alert", message); } catch { }
+        }
+    }
+
     private async Task SpeakBroadcastAsync(string text)
     {
         string? error = await _voice.SpeakAsync(Theme.Clip(text, 1500));
@@ -457,6 +476,12 @@ public sealed class MainForm : Form
                 if (name == "holo.show") ShowHolo(data);
                 else if (name == "ui.open" && data.ValueKind == System.Text.Json.JsonValueKind.Object && data.TryGetProperty("view", out var view))
                     OpenPanel(view.GetString() ?? "");
+                else if (name == "hardware.alert") OnHardwareAlert(data);
+                else if (name == "hardware.alert_cleared")
+                {
+                    string subject = data.ValueKind == System.Text.Json.JsonValueKind.Object && data.TryGetProperty("subject", out var subj) && subj.ValueKind == System.Text.Json.JsonValueKind.String ? subj.GetString() ?? "hardware" : "hardware";
+                    _activity.Add("hardware", "Cleared: " + subject);
+                }
             }));
         }
         catch { }

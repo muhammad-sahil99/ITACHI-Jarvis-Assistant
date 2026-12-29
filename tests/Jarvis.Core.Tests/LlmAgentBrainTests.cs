@@ -1,3 +1,4 @@
+using System.Text.Json;
 using System.Text.RegularExpressions;
 using Jarvis.Core.Agents;
 using Jarvis.Core.Bridge;
@@ -34,7 +35,7 @@ public class LlmAgentBrainTests
     private static HashSet<string> Catalog(BridgeClient bridge, System.Text.Json.JsonElement tools)
     {
         var allowed = new HashSet<string>(StringComparer.Ordinal);
-        foreach (var group in new[] { "browser", "desktop", "terminal", "file", "office", "ai", "web", "skills", "memory", "ui" })
+        foreach (var group in new[] { "browser", "desktop", "terminal", "file", "office", "ai", "web", "skills", "memory", "ui", "hardware" })
             foreach (var item in tools.GetProperty(group).EnumerateArray())
                 allowed.Add(item.GetString()!);
         foreach (var connector in tools.GetProperty("connectors").EnumerateObject())
@@ -58,7 +59,7 @@ public class LlmAgentBrainTests
 
         var messages = LlmAgentBrain.BuildMessages(ChefContext());
         string guide = messages[0].Content;
-        var named = Regex.Matches(guide, @"\b(?:browser|desktop|memory|terminal|file|office|ai|web|skill|ui|holo)\.[a-z_]+|\bconnector\.[a-z_]+\.[a-z_]+")
+        var named = Regex.Matches(guide, @"\b(?:browser|desktop|memory|terminal|file|office|ai|web|skill|ui|holo|hardware)\.[a-z_]+|\bconnector\.[a-z_]+\.[a-z_]+")
             .Select(m => m.Value).Distinct().OrderBy(n => n).ToList();
 
         Assert.NotEmpty(named);
@@ -82,6 +83,7 @@ public class LlmAgentBrainTests
         Assert.Contains("web.fetch", named);
         Assert.Contains("ui.open", named);
         Assert.Contains("holo.show", named);
+        Assert.Contains("hardware.status", named);
         Assert.DoesNotContain("desktop.focus_window", named);
         Assert.DoesNotContain("connector.whatsapp.search_chat", named);
         Assert.DoesNotContain("connector.whatsapp.start_call", named);
@@ -103,6 +105,18 @@ public class LlmAgentBrainTests
         Assert.True(features.GetProperty("features").GetProperty("C6").GetBoolean());
         Assert.True(features.GetProperty("features").GetProperty("D4").GetBoolean());
         Assert.True(features.GetProperty("features").GetProperty("F3").GetBoolean()); // F group built
+        Assert.True(features.GetProperty("features").GetProperty("I1").GetBoolean()); // I group built
+        Assert.True(features.GetProperty("features").GetProperty("I2").GetBoolean());
+        // I1/I2: the real hardware route answers with this machine's readings and rule state.
+        var hardware = await bridge.CallAsync("hardware.status");
+        Assert.True(hardware.GetProperty("ok").GetBoolean());
+        Assert.False(string.IsNullOrWhiteSpace(hardware.GetProperty("platform").GetString()));
+        Assert.True(hardware.GetProperty("resources").GetProperty("cpu_count").GetInt32() >= 1);
+        Assert.True(hardware.GetProperty("resources").GetProperty("memory").GetProperty("total_gb").GetDouble() > 0);
+        Assert.True(hardware.GetProperty("resources").GetProperty("disks").GetArrayLength() >= 1);
+        Assert.Equal(JsonValueKind.Array, hardware.GetProperty("alerts").ValueKind);
+        Assert.True(hardware.GetProperty("rules_enabled").GetBoolean());
+        Assert.Contains("hardware.status", tools.GetProperty("hardware").EnumerateArray().Select(x => x.GetString()));
         var info = await bridge.CallAsync("system.info");
         Assert.Equal(2, info.GetProperty("data_version").GetInt32());
         var vault = await bridge.CallAsync("vault.status");

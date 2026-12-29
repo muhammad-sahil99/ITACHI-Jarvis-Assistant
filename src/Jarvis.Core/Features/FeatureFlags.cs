@@ -10,7 +10,7 @@ namespace Jarvis.Core.Features;
 /// </summary>
 public sealed class FeatureFlags
 {
-    private static readonly HashSet<string> BuiltGroupDefaults = new(StringComparer.OrdinalIgnoreCase) { "H1", "H2", "H3", "H4", "H5", "B1", "B2", "B3", "B4", "B5", "B6", "B7", "A1", "A2", "A3", "A4", "A5", "A6", "A7", "A8", "E1", "E2", "E3", "E4", "E5", "E6", "C1", "C2", "C3", "C4", "C5", "C6", "D1", "D2", "D3", "D4", "F1", "F2", "F3", "F4", "G1", "G2", "G3", "G4" };
+    private static readonly HashSet<string> BuiltGroupDefaults = new(StringComparer.OrdinalIgnoreCase) { "H1", "H2", "H3", "H4", "H5", "B1", "B2", "B3", "B4", "B5", "B6", "B7", "A1", "A2", "A3", "A4", "A5", "A6", "A7", "A8", "E1", "E2", "E3", "E4", "E5", "E6", "C1", "C2", "C3", "C4", "C5", "C6", "D1", "D2", "D3", "D4", "F1", "F2", "F3", "F4", "G1", "G2", "G3", "G4", "I1", "I2" };
     private readonly IReadOnlyDictionary<string, bool>? _values;
 
     public FeatureFlags(IReadOnlyDictionary<string, bool>? values = null) { _values = values; }

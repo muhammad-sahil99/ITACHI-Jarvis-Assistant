@@ -25,6 +25,7 @@ VIEWS: dict[str, dict[str, str]] = {
     "activity": {"title": "Activity", "description": "The live event log."},
     "permissions": {"title": "Permissions", "description": "Role tool permissions and limits."},
     "sandbox": {"title": "Sandbox", "description": "What this machine offers for isolation."},
+    "hardware": {"title": "Hardware", "description": "CPU, memory, disk, temperatures, fans, voltages and GPU."},
 }
 
 _ALIASES = {

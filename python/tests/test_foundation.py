@@ -24,12 +24,14 @@ class FeatureStoreTests(unittest.TestCase):
 
     def test_defaults_match_the_audit(self):
         self.assertEqual(len(DEFAULT_FEATURES), 67)
-        self.assertEqual(sum(1 for v in DEFAULT_FEATURES.values() if v), 49)  # A, B, E, F and H groups built
-        self.assertEqual(sum(1 for v in DEFAULT_FEATURES.values() if not v), 18)  # not built yet
+        self.assertEqual(sum(1 for v in DEFAULT_FEATURES.values() if v), 51)  # A, B, E, F, I and H groups built
+        self.assertEqual(sum(1 for v in DEFAULT_FEATURES.values() if not v), 16)  # not built yet
         self.assertTrue(DEFAULT_FEATURES["C1"])
         self.assertTrue(DEFAULT_FEATURES["A4"])
         self.assertTrue(DEFAULT_FEATURES["E2"])
         self.assertTrue(DEFAULT_FEATURES["F3"])  # F group built
+        self.assertTrue(DEFAULT_FEATURES["I1"])  # I group built
+        self.assertTrue(DEFAULT_FEATURES["I2"])
         self.assertEqual(self.store.load(), DEFAULT_FEATURES)
         self.assertFalse(self.store.path.exists())  # reading does not create the file
 

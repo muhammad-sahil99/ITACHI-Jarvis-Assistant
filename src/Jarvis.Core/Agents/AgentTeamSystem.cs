@@ -480,6 +480,20 @@ public sealed class AgentTeamSystem : IAsyncDisposable
         await Task.CompletedTask.ConfigureAwait(false);
     }
 
+    /// <summary>
+    /// I2: a local system event (for example a hardware alert) is put into Chef's inbox and
+    /// the shared log. No model call starts here; Chef sees it on its next turn and answers.
+    /// </summary>
+    public bool NotifyChef(string kind, string text)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return false;
+        string cleanKind = string.IsNullOrWhiteSpace(kind) ? "system.event" : kind.Trim().ToLowerInvariant();
+        var payload = ToElement(new Dictionary<string, object?> { ["text"] = text.Trim(), ["kind"] = cleanKind });
+        bool delivered = Post(new AgentMessage { From = "System", To = "Chef", Kind = cleanKind, Payload = payload, ReplyTo = "" });
+        Log(new { type = "system.event", kind = cleanKind, text = text.Trim() });
+        return delivered;
+    }
+
     internal void EmitUser(string text)
     {
         if (string.IsNullOrWhiteSpace(text)) return;

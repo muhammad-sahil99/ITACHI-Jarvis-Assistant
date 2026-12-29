@@ -84,7 +84,7 @@ public static class AgentRoster
         AgentRoles.Verifier => new(new[]
         {
             "browser.read", "browser.verify", "browser.list_tabs", "browser.screenshot", "desktop.observe", "desktop.list_windows", "desktop.uia_tree",
-            "file.read", "file.list", "file.search", "web.search", "web.fetch", "ai.vision", "memory.*", "skill.list",
+            "file.read", "file.list", "file.search", "web.search", "web.fetch", "hardware.status", "ai.vision", "memory.*", "skill.list",
         }, 8, 120, 0),
         AgentRoles.Coder => new(new[] { "file.*", "terminal.*", "web.*", "browser.open_tab", "browser.navigate", "browser.read", "browser.screenshot", "memory.*", "skill.*" }, 12, 180, 0),
         _ => new(new[] { "browser.*", "desktop.*", "file.*", "terminal.*", "web.*", "memory.*", "skill.*" }, 10, 150, 0),
