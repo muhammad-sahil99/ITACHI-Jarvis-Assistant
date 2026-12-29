@@ -2,6 +2,7 @@ using System.Text;
 using System.Text.Json;
 using Jarvis.Core.Bridge;
 using Jarvis.Core.Features;
+using Jarvis.Core.Usage;
 
 namespace Jarvis.Core.Agents;
 
@@ -37,6 +38,9 @@ public sealed class BridgeAiChat : IAiChat, IPurposeAwareChat
         if (!string.IsNullOrWhiteSpace(provider)) parameters["provider"] = provider;
         if (!string.IsNullOrWhiteSpace(purpose)) parameters["purpose"] = purpose;
         var data = await _bridge.CallAsync("ai.chat", parameters, TimeSpan.FromSeconds(150), ct).ConfigureAwait(false);
+        // K12: add this call's tokens and cost to the task that is running in this async flow.
+        var usage = AiChatUsage.Parse(data);
+        if (usage is not null) TaskUsageScope.Record(usage);
         return data.ValueKind == JsonValueKind.Object && data.TryGetProperty("content", out var content) && content.ValueKind == JsonValueKind.String ? content.GetString() ?? "" : "";
     }
 }

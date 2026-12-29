@@ -34,6 +34,9 @@ proceeds. Nothing in this file is claimed as working.
   logic here; the Windows desktop driver never ran. The `SCREEN/MIC IN USE` status label, the
   lock/unlock dialog, recovery-code display and the app-lock start gate compiled but were not
   viewed on Windows.
+- **K12 automatic task recording**: verified in Core tests and end-to-end against the real sidecar
+  with a local fake OpenAI-compatible model, but not run inside the Windows app. The Usage view
+  does not show the new report yet (only `usage.report` and the briefing use it).
 - **Needs a cloud service**: a SaaS backend (J3) for accounts, licences, billing and sync
   was not built. JARVIS stays local-first. Auto-update with rollback (J1 gap) needs a
   release feed to download from and was not built.
@@ -85,7 +88,7 @@ proceeds. Nothing in this file is claimed as working.
 export PATH="$HOME/.dotnet:$PATH"        # .NET SDK 10.0.405 is installed in ~/.dotnet
 PYTHONPATH=python python3 -m compileall -q python/jarvis_ai
 PYTHONPATH=python python3 -m unittest discover -s python/tests       # 253 tests, 6 skipped
-dotnet test tests/Jarvis.Core.Tests/Jarvis.Core.Tests.csproj          # 116 tests
+dotnet test tests/Jarvis.Core.Tests/Jarvis.Core.Tests.csproj          # 122 tests
 dotnet build src/Jarvis.App/Jarvis.App.csproj -p:EnableWindowsTargeting=true
 dotnet build src/Jarvis.Setup/Jarvis.Setup.csproj
 ```

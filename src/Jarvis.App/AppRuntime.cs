@@ -4,6 +4,7 @@ using Jarvis.Core.Bridge;
 using Jarvis.Core.Features;
 using Jarvis.Core.Memory;
 using Jarvis.Core.Providers;
+using Jarvis.Core.Usage;
 
 namespace Jarvis.App;
 
@@ -84,7 +85,7 @@ public sealed class AppRuntime : IAsyncDisposable
             var checkpoints = new TaskCheckpointStore(Path.Combine(home, "checkpoints.json"));
             var agents = new AgentTeamSystem(brain, harness, memory, Path.Combine(home, "logs", "agents.jsonl"), features: features,
                 permissionLookup: profile => features.IsEnabled("F4") && permissions.Overrides.ContainsKey(profile.Role) ? permissions.EffectiveFor(profile.Role) : null,
-                checkpoints: checkpoints);
+                checkpoints: checkpoints, usageSink: new BridgeTaskUsageSink(bridge));
             return new AppRuntime(home, pythonDir, pythonExe, bridge, memory, leases, approvals, prompts, features, permissions, harness, brain, agents);
         }
         catch

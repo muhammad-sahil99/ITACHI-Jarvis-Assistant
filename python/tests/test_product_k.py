@@ -768,6 +768,12 @@ class UsageK12Tests(unittest.TestCase):
                 store.record({"label": "x", "status": "done"})
             with self.assertRaises(Exception):
                 store.record({"label": "x", "status": "verified", "duration_s": -1})
+            with self.assertRaises(Exception):
+                store.record({"label": "x", "status": "verified", "ended_at": 20_000_000_000})
+            # The C# app sends Unix epoch seconds (about 1.79e9 in 2026); those must be accepted.
+            epoch = store.record({"label": "Epoch task", "agent": "Chef", "status": "completed", "started_at": 1_796_000_000.0, "ended_at": 1_796_000_003.5})
+            self.assertAlmostEqual(epoch["task"]["duration_s"], 3.5, places=3)
+            self.assertEqual(epoch["task"]["started_at"], 1_796_000_000.0)
 
             (home / "quota_state.json").write_text(json.dumps({"latency": {"openai\x1fgpt-4o": 1.25}}), encoding="utf-8")
 
@@ -790,13 +796,14 @@ class UsageK12Tests(unittest.TestCase):
             self.assertEqual(report["providers"]["totals"]["success_rate"], 0.8)
             self.assertEqual(report["providers"]["totals"]["cost_usd"], 0.05)
             tasks = report["tasks"]
-            self.assertEqual(tasks["count"], 2)
-            self.assertEqual(tasks["success_rate"], 0.5)
-            self.assertEqual(tasks["avg_time_s"], 7.0)
+            self.assertEqual(tasks["count"], 3)
+            self.assertEqual(tasks["success_rate"], 0.6667)  # verified + epoch, one failed
+            self.assertEqual(tasks["avg_time_s"], 5.833)  # (10 + 4 + 3.5) / 3
             self.assertEqual(tasks["total_tokens"], 180)
             self.assertEqual(tasks["total_cost_usd"], 0.012)
             by_agent = {a["agent"]: a for a in tasks["by_agent"]}
             self.assertEqual(by_agent["Chef"]["success_rate"], 1.0)
+            self.assertEqual(by_agent["Chef"]["tasks"], 2)  # earlier task + epoch task
             self.assertEqual(by_agent["Scribe"]["tokens"], 30)
             self.assertEqual(by_agent["Scribe"]["avg_time_s"], 4.0)
             # Route records a task too, and the report route reads it back.
@@ -804,7 +811,7 @@ class UsageK12Tests(unittest.TestCase):
             added = disp.dispatch("usage.record_task", {"label": "Route task", "status": "verified", "duration_s": 2})
             self.assertEqual(added["task"]["label"], "Route task")
             routed = disp.dispatch("usage.report", {})
-            self.assertEqual(routed["tasks"]["count"], 3)
+            self.assertEqual(routed["tasks"]["count"], 4)
             self.assertEqual(routed["providers"]["rows"], [])  # no provider keys configured in this home
             FeatureStore(home).set("K12", False)
             with self.assertRaises(Exception) as ctx:

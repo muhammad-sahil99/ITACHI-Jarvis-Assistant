@@ -5,6 +5,7 @@ using Jarvis.Core.Actions;
 using Jarvis.Core.Bridge;
 using Jarvis.Core.Features;
 using Jarvis.Core.Memory;
+using Jarvis.Core.Usage;
 
 namespace Jarvis.Core.Agents;
 
@@ -23,6 +24,8 @@ public sealed class AgentTeamSystem : IAsyncDisposable
     private readonly IReadOnlyDictionary<string, AgentPermissions>? _permissionOverrides;
     private readonly Func<AgentProfile, AgentPermissions?>? _permissionLookup;
     private readonly FeatureFlags _features;
+    // K12: optional sink for per-turn task metrics (time, model calls, tokens, cost).
+    private readonly ITaskUsageSink? _usageSink;
 
     public IAgentBrain Brain { get; }
     public TaskHarness Harness { get; }
@@ -35,12 +38,13 @@ public sealed class AgentTeamSystem : IAsyncDisposable
 
     public AgentTeamSystem(IAgentBrain brain, TaskHarness harness, MemoryStore memory, string? eventLogPath = null,
         IReadOnlyDictionary<string, AgentPermissions>? permissions = null, FeatureFlags? features = null,
-        Func<AgentProfile, AgentPermissions?>? permissionLookup = null, TaskCheckpointStore? checkpoints = null)
+        Func<AgentProfile, AgentPermissions?>? permissionLookup = null, TaskCheckpointStore? checkpoints = null, ITaskUsageSink? usageSink = null)
     {
         Brain = brain;
         Harness = harness;
         Memory = memory;
         Checkpoints = checkpoints;
+        _usageSink = usageSink;
         _logPath = eventLogPath;
         // C2: optional per-name or per-role permission overrides on top of the role defaults.
         _permissionOverrides = permissions ?? new Dictionary<string, AgentPermissions>(StringComparer.OrdinalIgnoreCase);
@@ -219,6 +223,14 @@ public sealed class AgentTeamSystem : IAsyncDisposable
 
     private static string? Str(JsonElement payload, string name) =>
         payload.ValueKind == JsonValueKind.Object && payload.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
+
+    /// <summary>K12: writes one finished turn to the usage sink; a failed write is ignored so the turn result stands.</summary>
+    internal async Task RecordUsageAsync(TaskUsageRecord record)
+    {
+        if (_usageSink is null) return;
+        try { await _usageSink.RecordAsync(record, CancellationToken.None).ConfigureAwait(false); }
+        catch { /* usage numbers are advisory; never break a turn for them */ }
+    }
 
     private static string PayloadText(JsonElement payload)
     {
@@ -679,6 +691,14 @@ public sealed class AgentTeamSystem : IAsyncDisposable
             string? replyText = null;
             TaskCheckpoint? checkpoint = null;
             TaskCheckpointStore? checkpointStore = isChef && _system.FeatureOn("J5") ? _system.Checkpoints : null;
+            // K12: every model call in this turn adds its usage to this scope.
+            var usageScope = new TaskUsageScope("", Name);
+            var outerUsageScope = TaskUsageScope.Begin(usageScope);
+            var usageWatch = System.Diagnostics.Stopwatch.StartNew();
+            var usageStartedAt = DateTimeOffset.UtcNow;
+            string turnStatus = "completed";
+            try
+            {
             foreach (var env in batch)
             {
                 var msg = env.Message;
@@ -827,6 +847,7 @@ public sealed class AgentTeamSystem : IAsyncDisposable
             if (stopped)
             {
                 // A role limit or a tool outside the role stops the turn; it is reported, not retried.
+                turnStatus = "blocked";
                 SetLastVerified(stopDetail);
                 if (checkpointStore != null && checkpoint != null)
                 {
@@ -856,6 +877,7 @@ public sealed class AgentTeamSystem : IAsyncDisposable
 
             if (blocked)
             {
+                turnStatus = isChef ? "failed" : "blocked";
                 if (checkpointStore != null && checkpoint != null)
                 {
                     checkpoint.Status = "blocked";
@@ -888,6 +910,7 @@ public sealed class AgentTeamSystem : IAsyncDisposable
                 }
                 catch (Exception e) when (e is not OperationCanceledException)
                 {
+                    turnStatus = "failed";
                     string message = "I could not form the team: " + e.Message;
                     if (userEnv?.Reply == null) _system.EmitUser(message); else replyText = message;
                     SetState("Idle", "", false);
@@ -959,6 +982,42 @@ public sealed class AgentTeamSystem : IAsyncDisposable
                 try { await _system.Memory.AddShortTermAsync("agent:" + Name, Profile.TeamId ?? "private", Name, "assistant", turnSummary, ct).ConfigureAwait(false); } catch { }
             }
             if (replyText != null) userEnv?.Reply?.TrySetResult(replyText);
+            }
+            catch
+            {
+                turnStatus = "failed";
+                throw;
+            }
+            finally
+            {
+                TaskUsageScope.End(outerUsageScope);
+                await RecordTurnUsageAsync(batch, userEnv, userText, usageScope, usageWatch.Elapsed.TotalSeconds, usageStartedAt, turnStatus).ConfigureAwait(false);
+            }
+        }
+
+        /// <summary>K12: sends the finished turn to the task metric store when the switch is on. Never fails the turn.</summary>
+        private async Task RecordTurnUsageAsync(List<AgentEnvelope> batch, AgentEnvelope? userEnv, string? userText, TaskUsageScope usage, double durationS, DateTimeOffset startedAt, string status)
+        {
+            if (!_system.FeatureOn("K12") || _system._usageSink is null) return;
+            var snapshot = usage.Snapshot();
+            bool taskTurn = userEnv != null || batch.Any(e => e.Message.Kind is "task.assign" or "help.request");
+            bool otherModelWork = snapshot.ModelCalls > 0 && batch.Any(e => e.Message.Kind != "status.query");
+            if (!taskTurn && !otherModelWork) return;
+            string label;
+            if (userEnv != null) label = CleanText(userText, 120);
+            else
+            {
+                var taskEnv = batch.FirstOrDefault(e => e.Message.Kind == "task.assign");
+                label = taskEnv is null ? "" : CleanText(Str(taskEnv.Message.Payload, "title"), 120);
+                if (label.Length == 0 && taskEnv is not null) label = CleanText(Str(taskEnv.Message.Payload, "goal"), 120);
+                if (label.Length == 0) label = CleanText(batch[0].Message.Kind + " from " + batch[0].Message.From, 120);
+            }
+            if (label.Length == 0) label = "Turn";
+            string taskId = userEnv?.Message.TaskId ?? batch.FirstOrDefault(e => !string.IsNullOrWhiteSpace(e.Message.TaskId))?.Message.TaskId ?? "";
+            var record = new TaskUsageRecord(label, Name, status, taskId,
+                startedAt.ToUnixTimeMilliseconds() / 1000.0, DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() / 1000.0,
+                Math.Max(0, durationS), snapshot.ModelCalls, snapshot.InputTokens, snapshot.OutputTokens, snapshot.CostUsd);
+            await _system.RecordUsageAsync(record).ConfigureAwait(false);
         }
 
         private static string CleanText(string? text, int max)

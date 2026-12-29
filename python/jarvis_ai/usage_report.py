@@ -33,8 +33,9 @@ def _number(value: Any, name: str, default: float = 0.0) -> float:
         number = float(value)
     except (TypeError, ValueError) as exc:
         raise UsageReportError(f"{name} must be a number of 0 or more.") from exc
-    if number < 0 or number != number or number > 1_000_000_000:
-        raise UsageReportError(f"{name} must be a number from 0 to 1000000000.")
+    # Timestamps are Unix epoch seconds (about 1.79e9 in 2026), so the cap is well above 1e9.
+    if number < 0 or number != number or number > 10_000_000_000:
+        raise UsageReportError(f"{name} must be a number from 0 to 10000000000.")
     return number
 
 
