@@ -38,6 +38,9 @@ proceeds. Nothing in this file is claimed as working.
   with a local fake OpenAI-compatible model, but not run inside the Windows app. The Usage view
   shows the report (task summary line and task grid, loaded by `UsageReportClient`), but the
   WinForms view was only compiled; it was not viewed on Windows.
+- **K7 Business view**: the summary line, list picker, record grid, follow-ups list and confirmed
+  delete are read through `BusinessClient` and tested against the real sidecar in Core tests. The
+  WinForms view and its new left-rail button were only compiled; they were not viewed on Windows.
 - **Needs a cloud service**: a SaaS backend (J3) for accounts, licences, billing and sync
   was not built. JARVIS stays local-first. Auto-update with rollback (J1 gap) needs a
   release feed to download from and was not built.
@@ -89,7 +92,7 @@ proceeds. Nothing in this file is claimed as working.
 export PATH="$HOME/.dotnet:$PATH"        # .NET SDK 10.0.405 is installed in ~/.dotnet
 PYTHONPATH=python python3 -m compileall -q python/jarvis_ai
 PYTHONPATH=python python3 -m unittest discover -s python/tests       # 253 tests, 6 skipped
-dotnet test tests/Jarvis.Core.Tests/Jarvis.Core.Tests.csproj          # 123 tests
+dotnet test tests/Jarvis.Core.Tests/Jarvis.Core.Tests.csproj          # 125 tests
 dotnet build src/Jarvis.App/Jarvis.App.csproj -p:EnableWindowsTargeting=true
 dotnet build src/Jarvis.Setup/Jarvis.Setup.csproj
 ```

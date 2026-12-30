@@ -274,6 +274,7 @@ class ControlF4Tests(unittest.TestCase):
         self.assertEqual(control.normalize_view("Chat"), "chat")
         self.assertEqual(control.normalize_view("control center"), "permissions")
         self.assertEqual(control.normalize_view("Providers"), "models")
+        self.assertEqual(control.normalize_view("Business"), "business")
         self.assertEqual(len(control.view_list()), len(control.VIEWS))
         self.assertIn("sandbox", [v["id"] for v in control.view_list()])
         for bad in ("", None, "nope", "settings"):

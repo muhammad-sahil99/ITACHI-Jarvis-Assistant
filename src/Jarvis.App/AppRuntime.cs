@@ -1,6 +1,7 @@
 using Jarvis.Core.Actions;
 using Jarvis.Core.Agents;
 using Jarvis.Core.Bridge;
+using Jarvis.Core.Business;
 using Jarvis.Core.Features;
 using Jarvis.Core.Memory;
 using Jarvis.Core.Providers;
@@ -17,6 +18,8 @@ public sealed class AppRuntime : IAsyncDisposable
     public ProviderClient Providers { get; }
     /// <summary>K12: task time, tokens and cost report.</summary>
     public UsageReportClient UsageReport { get; }
+    /// <summary>K7: local business records — leads, quotes, invoices and orders.</summary>
+    public BusinessClient Business { get; }
     public MemoryStore Memory { get; }
     public LeaseManager Leases { get; }
     public ApprovalBroker Approvals { get; }
@@ -35,6 +38,7 @@ public sealed class AppRuntime : IAsyncDisposable
         Home = home; PythonDir = pythonDir; PythonExecutable = pythonExe; Bridge = bridge; Memory = memory; Leases = leases; Approvals = approvals; Prompts = prompts; Features = features; Permissions = permissions; Harness = harness; Brain = brain; Agents = agents;
         Providers = new ProviderClient(bridge);
         UsageReport = new UsageReportClient(bridge);
+        Business = new BusinessClient(bridge);
     }
 
     public static AppRuntime Start()
