@@ -36,7 +36,22 @@ proceeds. Nothing in this file is claimed as working.
   viewed on Windows.
 - **K12 automatic task recording**: verified in Core tests and end-to-end against the real sidecar
   with a local fake OpenAI-compatible model, but not run inside the Windows app. The Usage view
-  does not show the new report yet (only `usage.report` and the briefing use it).
+  shows the report (task summary line and task grid, loaded by `UsageReportClient`), but the
+  WinForms view was only compiled; it was not viewed on Windows.
+- **K13 background desktop input**: `automation/background.py` posts Win32 window messages and uses
+  UIA `Value` fill; the message logic, focus guard and service routes are tested on Linux with a fake
+  Win32 API, but the ctypes Win32 calls never ran on Windows. Posted input is not read back
+  (`verified: false`); only the UIA fill is verified.
+- **K14 local Windows speech**: `local_speech.py` runs a PowerShell `System.Speech` helper. The
+  arguments, script contents, confidence gate and error mapping are tested on Linux with a fake
+  runner; the helper was not run on Windows or with a real microphone. The App MIC button tries
+  `voice.listen_local` first (STOP cancels the local call and skips the cloud fallback) and falls back to cloud recording (`voice.transcribe`) through
+  `VoiceInputRouter`, which is tested with fakes only; the button flow was not run in the app.
+- **K7 Business view**: the summary line, list picker, search, record grid, editor (add/change/delete),
+  one-click steps (advance lead or order, make invoice from quote, mark invoice paid) and follow-ups
+  list use `BusinessClient`, `BusinessActions` and `BusinessEditor`. The editor flow and quick steps
+  are tested against the real sidecar in Core tests, without WinForms. The WinForms view and its new
+  left-rail button were only compiled; they were not viewed on Windows.
 - **Needs a cloud service**: a SaaS backend (J3) for accounts, licences, billing and sync
   was not built. JARVIS stays local-first. Auto-update with rollback (J1 gap) needs a
   release feed to download from and was not built.
@@ -87,8 +102,8 @@ proceeds. Nothing in this file is claimed as working.
 ```bash
 export PATH="$HOME/.dotnet:$PATH"        # .NET SDK 10.0.405 is installed in ~/.dotnet
 PYTHONPATH=python python3 -m compileall -q python/jarvis_ai
-PYTHONPATH=python python3 -m unittest discover -s python/tests       # 253 tests, 6 skipped
-dotnet test tests/Jarvis.Core.Tests/Jarvis.Core.Tests.csproj          # 122 tests
+PYTHONPATH=python python3 -m unittest discover -s python/tests       # 288 tests, 6 skipped
+dotnet test tests/Jarvis.Core.Tests/Jarvis.Core.Tests.csproj          # 145 tests
 dotnet build src/Jarvis.App/Jarvis.App.csproj -p:EnableWindowsTargeting=true
 dotnet build src/Jarvis.Setup/Jarvis.Setup.csproj
 ```

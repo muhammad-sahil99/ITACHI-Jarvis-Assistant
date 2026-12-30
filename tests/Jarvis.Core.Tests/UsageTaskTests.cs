@@ -211,6 +211,61 @@ public class UsageTaskTests
         Assert.Null(TaskUsageScope.Current);
     }
 
+    [Fact]
+    public void Usage_report_client_parses_task_rows_summary_and_agents()
+    {
+        using var doc = JsonDocument.Parse("""
+        {"ok":true,"generated_at":"2026-12-30 10:00 UTC",
+         "providers":{"rows":[],"totals":{"requests":0,"failed_requests":0,"success_rate":null,"input_tokens":0,"output_tokens":0,"cost_usd":0},"error":""},
+         "tasks":{"count":2,"success_rate":0.5,"avg_time_s":3.5,"total_tokens":300,"total_cost_usd":0.01,
+           "records":[
+             {"id":"a1","task_id":"chat-1","label":"Say hello","agent":"Chef","status":"completed","ok":true,"duration_s":1.5,"model_calls":1,"tokens":150,"input_tokens":120,"output_tokens":30,"cost_usd":0.004,"recorded_at":1790000000},
+             {"id":"a2","task_id":"task-2","label":"Open example.com","agent":"Maya","status":"failed","ok":false,"duration_s":5.5,"model_calls":2,"tokens":150,"input_tokens":100,"output_tokens":50,"cost_usd":0.006,"recorded_at":1790000010}],
+           "by_agent":[{"agent":"Chef","tasks":1,"ok":1,"success_rate":1.0,"avg_time_s":1.5,"tokens":150,"cost_usd":0.004}],
+           "error":""}}
+        """);
+        var report = UsageReportClient.Parse(doc.RootElement);
+        Assert.True(report.Ok);
+        Assert.Equal("2026-12-30 10:00 UTC", report.GeneratedAt);
+        Assert.Equal(2, report.Tasks.Count);
+        Assert.Equal(0.5, report.Tasks.SuccessRate!.Value, 4);
+        Assert.Equal(3.5, report.Tasks.AvgTimeS!.Value, 4);
+        Assert.Equal(300, report.Tasks.TotalTokens);
+        Assert.Equal(0.01, report.Tasks.TotalCostUsd, 6);
+
+        var first = report.Tasks.Records[0];
+        Assert.Equal("Say hello", first.Label);
+        Assert.Equal("Chef", first.Agent);
+        Assert.Equal("completed", first.Status);
+        Assert.True(first.Ok);
+        Assert.Equal(150, first.Tokens);
+        Assert.Equal(1.5, first.DurationS, 4);
+        Assert.Equal(1, first.ModelCalls);
+        Assert.Equal(0.004, first.CostUsd, 6);
+        Assert.NotEqual("—", first.When);
+
+        var second = report.Tasks.Records[1];
+        Assert.Equal("Maya", second.Agent);
+        Assert.False(second.Ok);
+        Assert.Equal("failed", second.Status);
+        Assert.Equal("Chef", report.Tasks.ByAgent[0].Agent);
+        Assert.Equal(150, report.Tasks.ByAgent[0].Tokens);
+
+        // The summary line shown in the Usage view carries count, success rate, time, tokens and cost.
+        Assert.Contains("2 tasks", report.Tasks.Summary);
+        Assert.Contains("success 50%", report.Tasks.Summary);
+        Assert.Contains("avg time 3.50 s", report.Tasks.Summary);
+        Assert.Contains("300 tokens", report.Tasks.Summary);
+        Assert.Contains("$0.0100", report.Tasks.Summary);
+        Assert.Equal("No task turns recorded yet. Send a chat message or run an agent, then refresh.", new UsageReportTasks().Summary);
+
+        // A missing timestamp shows a dash, not a 1970 date.
+        Assert.Equal("—", new UsageReportTaskRow().When);
+        // Non-object replies are rejected so the view can show an error instead of empty rows.
+        using var bad = JsonDocument.Parse("[]");
+        Assert.Throws<BridgeException>(() => UsageReportClient.Parse(bad.RootElement));
+    }
+
     private static int FreePort()
     {
         var probe = new TcpListener(IPAddress.Loopback, 0);
@@ -315,6 +370,22 @@ public class UsageTaskTests
             Assert.Equal("Chef", agents[0].GetProperty("agent").GetString());
             Assert.Equal(1, agents[0].GetProperty("tasks").GetInt32());
             Assert.Equal(150, agents[0].GetProperty("tokens").GetInt32());
+
+            // The app's UsageReportClient reads the same rows that the Usage view shows.
+            var clientReport = await new UsageReportClient(bridge).GetAsync();
+            Assert.Equal(1, clientReport.Tasks.Count);
+            Assert.Equal(1.0, clientReport.Tasks.SuccessRate!.Value, 4);
+            Assert.Equal(150, clientReport.Tasks.TotalTokens);
+            Assert.Equal(0.00036, clientReport.Tasks.TotalCostUsd, 8);
+            var shown = Assert.Single(clientReport.Tasks.Records);
+            Assert.Equal("Say hello", shown.Label);
+            Assert.Equal("Chef", shown.Agent);
+            Assert.Equal("completed", shown.Status);
+            Assert.True(shown.Ok);
+            Assert.Equal(150, shown.Tokens);
+            Assert.Equal(0.00036, shown.CostUsd, 8);
+            Assert.Contains("1 task · success 100%", clientReport.Tasks.Summary);
+            Assert.Contains("150 tokens", clientReport.Tasks.Summary);
 
             // The provider side of the same report comes from the real quota ledger.
             var providerRows = report.GetProperty("providers").GetProperty("rows");

@@ -112,6 +112,7 @@ class Dispatcher:
         self.privacy = ConsentStore(self.home)
         self._benchmark_runner: BenchmarkRunner | None = None
         self._api: LocalApiServer | None = None
+        self._local_speech: Any = None
         self.voice = VoiceService(openai_key, self.home, transport=transport, keys_getter=openai_keys, features=lambda fid: self._features().is_enabled(fid))
         self.connectors = ConnectorRegistry(
             self.automation, self.voice, self.home, emit=self.emit, transport=transport,
@@ -155,6 +156,7 @@ class Dispatcher:
             "connectors.hand_back": lambda p: self.connectors.hand_back(self._str(p, "connector_id")),
             "voice.status": lambda p: self.voice.status(), "voice.speak": lambda p: self.voice.speak(self._str(p, "text"), p.get("out_path")),
             "voice.transcribe": self.voice_transcribe, "voice.preferences": self.voice_preferences,
+            "voice.listen_local": self.voice_listen_local,
             "sound.list": self.sound_list,
             "holo.show": self.holo_show, "holo.list": self.holo_list,
             "ui.views": self.ui_views, "ui.open": self.ui_open, "sandbox.status": self.sandbox_status_route,
@@ -758,6 +760,22 @@ class Dispatcher:
     def voice_transcribe(self, p: dict[str, Any]) -> dict[str, Any]:
         self._require("F1", "voice input and speech")
         return self.voice.transcribe(p.get("path"), p.get("language"), p.get("prompt"))
+
+    def voice_listen_local(self, p: dict[str, Any]) -> dict[str, Any]:
+        """K14: one short request recognised on this PC by the built-in Windows recognizer."""
+        self._require("K14", "local Windows speech recognition")
+        from .local_speech import LocalSpeech, LocalSpeechError
+
+        if self._local_speech is None:
+            self._local_speech = LocalSpeech()
+        try:
+            out = self._local_speech.listen(
+                seconds=p.get("seconds", 8.0), commands=p.get("commands"), culture=p.get("culture") or "en-US",
+                end_silence_ms=p.get("end_silence_ms", 430), min_confidence=p.get("min_confidence", 0.65),
+            )
+        except LocalSpeechError as exc:
+            raise BridgeError(exc.code, exc.message) from exc
+        return {**out, "method": "voice.listen_local"}
 
     def voice_preferences(self, p: dict[str, Any]) -> dict[str, Any]:
         self._require("F1", "voice input and speech")

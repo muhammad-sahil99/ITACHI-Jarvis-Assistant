@@ -64,7 +64,7 @@ function Get-Info($el, $depth) {
   $patterns = Get-Patterns $el
   return [ordered]@{
     role = $role; name = [string]$r.Name; automation_id = [string]$r.AutomationId; class_name = [string]$r.ClassName;
-    enabled = [bool]$r.IsEnabled; focused = [bool]$r.HasKeyboardFocus; bounds = $bounds; value = $val;
+    enabled = [bool]$r.IsEnabled; focused = [bool]$r.HasKeyboardFocus; password = [bool]$r.IsPassword; bounds = $bounds; value = $val;
     patterns = $patterns; depth = $depth
   }
 }
@@ -124,10 +124,26 @@ try {
     $rootInfo = Get-Info $root 0
     @{ ok = $true; action = 'tree'; root = $rootInfo; nodes = $nodes; count = $nodes.Count } | ConvertTo-Json -Compress -Depth 8
   }
-  elseif ($action -eq 'focus' -or $action -eq 'invoke' -or $action -eq 'value') {
+  elseif ($action -eq 'focus' -or $action -eq 'invoke' -or $action -eq 'value' -or $action -eq 'set') {
     $target = Find-Target $root $p.name $p.role $p.index
     if ($null -eq $target) { @{ ok = $true; found = $false } | ConvertTo-Json -Compress -Depth 8; return }
-    if ($action -eq 'focus') {
+    if ($action -eq 'set') {
+      $info = Get-Info $target 0
+      if ($info.password) { @{ ok = $true; found = $true; done = 'password_blocked'; info = $info } | ConvertTo-Json -Compress -Depth 8; return }
+      $done = 'none'
+      $full = $null
+      try {
+        $pat = $null
+        if ($target.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$pat)) {
+          if ($pat.Current.IsReadOnly) { $done = 'read_only' }
+          else { $pat.SetValue([string]$p.text); $done = 'value'; $full = [string]$pat.Current.Value }
+        }
+      } catch { $done = 'none' }
+      $after = Get-Info $target 0
+      if ($null -ne $full) { $after.value = $full }
+      @{ ok = $true; found = $true; done = $done; info = $after } | ConvertTo-Json -Compress -Depth 8
+    }
+    elseif ($action -eq 'focus') {
       $target.SetFocus()
       Start-Sleep -Milliseconds 80
       $info = Get-Info $target 0
@@ -277,3 +293,24 @@ class UiaClient:
         if not result.get("found"):
             raise UiaError("not_found", f"No control named '{name}' was found in the window.")
         return {"done": str(result.get("done") or "none"), "info": result.get("info") or {}}
+
+    def set_value(self, hwnd: int, name: str, text: str, role: str | None = None, index: int = 0) -> dict[str, Any]:
+        """K13: fill a field through the Value pattern in the background, then read the value back."""
+        if not isinstance(text, str) or len(text) > 10_000 or "\x00" in text:
+            raise UiaError("bad_text", "Text must be up to 10000 characters without a null character.")
+        result = self._run({"action": "set", "hwnd": hwnd, "name": name, "role": clean_role(role), "index": index, "text": text})
+        if not result.get("found"):
+            raise UiaError("not_found", f"No control named '{name}' was found in the window.")
+        info = result.get("info") or {}
+        done = str(result.get("done") or "none")
+        if done == "password_blocked" or info.get("password"):
+            raise UiaError("password_blocked", "Password fields are never filled automatically.")
+        if done == "read_only":
+            raise UiaError("read_only", "The field is read-only.")
+        if done != "value":
+            raise UiaError("no_value_pattern", "The control does not accept a value through UI Automation.")
+        value = info.get("value")
+        expected = text.replace("\r\n", "\n")
+        if value is None or str(value).replace("\r\n", "\n") != expected:
+            raise UiaError("typed_value_mismatch", "The text read back from the field does not match what was sent.")
+        return info

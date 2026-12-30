@@ -35,6 +35,7 @@ public sealed class MainForm : Form
     private readonly SkillsView _skillsView;
     private readonly ControlCenterView _controlView;
     private readonly HardwareView _hardwareView;
+    private readonly BusinessView _businessView;
     private readonly ActivityView _activity;
     private readonly GlowButton _stopAllButton;
     private readonly SoundBank _sounds;
@@ -142,7 +143,7 @@ public sealed class MainForm : Form
         railCard.Controls.Add(railTitle);
         var sections = new (string Name, string Glyph)[]
         {
-            ("Chat", "◆"), ("Agents", "●"), ("Teams", "◌"), ("Terminal", ">_"), ("Memory", "◈"), ("Skills", "⚙"), ("Connectors", "⇄"), ("Models", "◇"), ("Usage", "▦"), ("Activity", "≡"), ("Hardware", "▥"), ("Control", "◎"),
+            ("Chat", "◆"), ("Agents", "●"), ("Teams", "◌"), ("Terminal", ">_"), ("Memory", "◈"), ("Skills", "⚙"), ("Connectors", "⇄"), ("Business", "▤"), ("Models", "◇"), ("Usage", "▦"), ("Activity", "≡"), ("Hardware", "▥"), ("Control", "◎"),
         };
         int y = 32;
         foreach (var (name, glyph) in sections)
@@ -252,10 +253,11 @@ public sealed class MainForm : Form
         _skillsView = new SkillsView(_runtime, text => _activity.Add("skills", text), SetStatus);
         _controlView = new ControlCenterView(_runtime, _activity.Add, SetStatus, OpenPanel);
         _hardwareView = new HardwareView(_runtime, _activity.Add, SetStatus);
+        _businessView = new BusinessView(_runtime, _activity.Add, SetStatus);
         foreach (var (name, view) in new (string, Control)[]
         {
             ("Chat", _chat), ("Agents", _agentsView), ("Teams", _teamsView), ("Terminal", _terminalView), ("Memory", _memoriesView), ("Skills", _skillsView),
-            ("Connectors", connectorsView), ("Models", modelsView), ("Usage", _usageView), ("Activity", _activity), ("Hardware", _hardwareView), ("Control", _controlView),
+            ("Connectors", connectorsView), ("Business", _businessView), ("Models", modelsView), ("Usage", _usageView), ("Activity", _activity), ("Hardware", _hardwareView), ("Control", _controlView),
         })
         {
             view.Dock = DockStyle.Fill;
@@ -371,6 +373,7 @@ public sealed class MainForm : Form
         if (section == "Agents") _agentsView.RefreshData(true);
         else if (section == "Teams") _teamsView.RefreshData(true);
         else if (section == "Usage") _ = _usageView.RefreshAsync();
+        else if (section == "Business") _ = _businessView.RefreshAsync();
         else if (section == "Terminal") _ = _terminalView.RefreshAsync();
         else if (section == "Memory") _ = _memoriesView.RefreshAsync();
         else if (section == "Skills") _ = _skillsView.RefreshAsync();
@@ -386,7 +389,7 @@ public sealed class MainForm : Form
         {
             "chat" => "Chat", "agents" => "Agents", "teams" => "Teams", "terminal" => "Terminal",
             "memory" => "Memory", "skills" => "Skills", "connectors" => "Connectors", "models" => "Models",
-            "usage" => "Usage", "activity" => "Activity", "permissions" => "Control", "sandbox" => "Control", "hardware" => "Hardware",
+            "usage" => "Usage", "activity" => "Activity", "permissions" => "Control", "sandbox" => "Control", "hardware" => "Hardware", "business" => "Business",
             _ => "",
         };
         if (section.Length > 0 && _views.ContainsKey(section))
