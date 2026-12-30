@@ -132,7 +132,9 @@ internal sealed class ChatView : UserControl
         _voiceToggle.Enabled = on && !_voice.IsBusy;
         _voiceToggle.Text = !on ? "VOICE OFF" : _voice.AutoSpeak ? "VOICE ON" : "VOICE OFF";
         string voiceLine = !on ? "Voice is off (switch F1)."
-            : _voice.Available ? $"Voice: {_voice.VoiceName} · mic: {_voice.SttModel}"
+            : _voice.Available && _voice.SttAvailable ? $"Voice: {_voice.VoiceName} · mic: cloud {_voice.SttModel}"
+            : _voice.Available && _voice.LocalSpeech ? $"Voice: {_voice.VoiceName} · mic: Windows speech (local)"
+            : _voice.LocalSpeech ? "Voice replies need an OpenAI key in Models. Mic is local Windows speech."
             : "Voice needs an OpenAI key in Models. No robotic fallback is used.";
         _hint.Text = "Ctrl+Enter sends  ·  risky actions always ask you first  ·  " + voiceLine;
         _core.VoiceLevel = _voice.Level;
@@ -141,7 +143,7 @@ internal sealed class ChatView : UserControl
 
     private async Task MicAsync()
     {
-        if (_busy || !_voice.Enabled) return;
+        if (_busy || !_voice.Enabled || _voice.IsBusy) return;
         if (_voice.IsRecording)
         {
             _mic.Enabled = false;
@@ -165,14 +167,33 @@ internal sealed class ChatView : UserControl
             OnVoiceChanged();
             return;
         }
-        string? startError = _voice.StartListening();
-        if (startError is not null)
+        // K14: local Windows speech first; the controller falls back to cloud recording.
+        _mic.Enabled = false;
+        _status(_voice.LocalSpeech ? "Listening with the Windows speech recognizer. Speak now." : "Starting the microphone. Speak now.");
+        var outcome = await _voice.ListenAsync();
+        if (IsDisposed) return;
+        if (!string.IsNullOrWhiteSpace(outcome.Text))
         {
-            Append("SYSTEM", "Voice input is not ready: " + startError);
-            _log("voice", startError);
-            _status("Voice input is not ready.");
+            string text = outcome.Text!.Trim();
+            _input.Text = string.IsNullOrWhiteSpace(_input.Text) ? text : _input.Text.TrimEnd() + " " + text;
+            _input.SelectionStart = _input.TextLength;
+            _input.Focus();
+            _log("voice", (outcome.Route == "local" ? "Heard (local): " : "Heard: ") + Theme.Clip(text, 200));
+            _status("Voice text is in the box. Press SEND or Ctrl+Enter.");
         }
-        else _status("Listening. Press STOP to finish. Speak now.");
+        else if (outcome.CloudRecording)
+        {
+            if (!string.IsNullOrWhiteSpace(outcome.LocalError))
+                _log("voice", "Local speech failed: " + outcome.LocalError + " — using cloud speech.");
+            _status("Listening with cloud speech. Press STOP to finish. Speak now.");
+        }
+        else
+        {
+            string error = outcome.Error ?? "Voice input failed.";
+            Append("SYSTEM", "Voice input failed: " + error);
+            _log("voice", "Voice input failed: " + error);
+            _status("Voice input failed.");
+        }
         OnVoiceChanged();
     }
 

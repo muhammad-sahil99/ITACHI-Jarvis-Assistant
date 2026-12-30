@@ -1,6 +1,7 @@
 using System.Text.Json;
 using Jarvis.App.Ui;
 using Jarvis.Core.Bridge;
+using Jarvis.Core.Voice;
 
 namespace Jarvis.App;
 
@@ -31,6 +32,8 @@ internal sealed class VoiceController
     public bool Enabled => _runtime.Features.IsEnabled("F1");
     public bool Available => Enabled && _available;
     public bool SttAvailable => Enabled && _sttAvailable;
+    /// <summary>K14: the built-in Windows speech recognizer can run on this PC (a separate switch).</summary>
+    public bool LocalSpeech => Enabled && _runtime.Features.IsEnabled("K14");
     public bool AutoSpeak => _autoSpeak;
     public string VoiceName => _voiceName;
     public string SttModel => _sttModel;
@@ -190,6 +193,74 @@ internal sealed class VoiceController
     {
         _speaking = speaking;
         Notify();
+    }
+
+    /// <summary>
+    /// K14: one MIC press. Try local Windows speech first; when the local recognizer is
+    /// missing or fails, fall back to cloud recording (the user presses STOP to transcribe).
+    /// </summary>
+    public async Task<VoiceInputOutcome> ListenAsync()
+    {
+        if (!Enabled) return new VoiceInputOutcome { Error = "The F1 voice switch is off." };
+        if (_busy) return new VoiceInputOutcome { Error = "A voice request is already running." };
+        if (_recording) return new VoiceInputOutcome { Error = "The microphone is already recording." };
+        _busy = true;
+        bool local = LocalSpeech;
+        if (local) { _listening = true; Notify(); }
+        try
+        {
+            bool cloud = SttAvailable;
+            var outcome = await VoiceInputRouter.ListenAsync(
+                localEnabled: local,
+                local: ListenOnPcAsync,
+                cloudAvailable: cloud,
+                startCloudRecording: localError =>
+                {
+                    // K14 failed; use the cloud route: record with MCI, then STOP calls voice.transcribe.
+                    Interrupt();
+                    string recordError = VoiceIo.StartRecording();
+                    if (recordError.Length > 0) return (false, recordError);
+                    _recording = true;
+                    _listening = true;
+                    _ = SetMicAsync(true);
+                    _recordingPath = Path.Combine(_runtime.Home, "voice", "input-" + DateTime.Now.ToString("yyyyMMdd-HHmmss") + ".wav");
+                    _sounds.Play("listen");
+                    return (true, null);
+                }).ConfigureAwait(true);
+            // Cloud speech may become ready after the first status refresh.
+            if (!cloud && outcome.Error == VoiceInputRouter.CloudNeedsKey) _ = RefreshAsync();
+            return outcome;
+        }
+        finally
+        {
+            if (!_recording) _listening = false;
+            _busy = false;
+            Notify();
+        }
+    }
+
+    /// <summary>K14: one short request recognised on this PC by the built-in Windows recognizer.</summary>
+    private async Task<(string? Text, string? Error)> ListenOnPcAsync()
+    {
+        try
+        {
+            var data = await _runtime.Bridge.CallAsync("voice.listen_local", new Dictionary<string, object?> { ["seconds"] = 8 }, TimeSpan.FromSeconds(60)).ConfigureAwait(true);
+            string text = Str(data, "text").Trim();
+            bool heard = data.ValueKind == JsonValueKind.Object && data.TryGetProperty("heard", out var h) && h.ValueKind == JsonValueKind.True;
+            bool accepted = data.ValueKind == JsonValueKind.Object && data.TryGetProperty("accepted", out var a) && a.ValueKind == JsonValueKind.True;
+            if (accepted && text.Length > 0) return (text, null);
+            if (!heard) return (null, "The local Windows recognizer heard nothing.");
+            if (!accepted) return (null, "The local Windows recognizer was not sure of the words.");
+            return (null, "The local Windows recognizer returned no text.");
+        }
+        catch (BridgeException e)
+        {
+            return (null, e.Message);
+        }
+        catch (Exception)
+        {
+            return (null, "Local Windows speech could not run.");
+        }
     }
 
     /// <summary>Start recording from the microphone. Returns an error text, or null when recording.</summary>
