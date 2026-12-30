@@ -26,7 +26,9 @@ BROWSER_OPS = [
 DESKTOP_OPS = [
     "click", "double_click", "right_click", "move", "scroll", "press", "type", "focus", "screenshot", "observe",
     "list_windows", "launch", "uia_tree", "uia_invoke", "uia_type", "dialogs", "dialog_answer",
+    "bg_click", "bg_type", "bg_key", "bg_scroll",
 ]
+BG_OPS = ("bg_click", "bg_type", "bg_key", "bg_scroll")
 TERMINAL_OPS = ["start", "run", "read", "list", "stop"]
 FILE_OPS = ["read", "write", "edit", "copy", "move", "rename", "delete", "list", "search"]
 OFFICE_APPS = ["word", "excel", "powerpoint", "outlook", "access"]
@@ -45,6 +47,7 @@ OP_FEATURES = {
 DESKTOP_OP_FEATURES = {
     "list_windows": "A3", "launch": "A3", "uia_tree": "A2", "uia_invoke": "A2", "uia_type": "A1",
     "dialogs": "A2", "dialog_answer": "A2",
+    "bg_click": "K13", "bg_type": "K13", "bg_key": "K13", "bg_scroll": "K13",
 }
 FILE_OP_FEATURES = {
     "read": "A5", "write": "A5", "edit": "A5", "copy": "A5", "move": "A5", "rename": "A5", "delete": "A5",
@@ -67,6 +70,7 @@ class AutomationService:
         self.emit = emit or (lambda _n, _d: None)
         self._lock = threading.Lock()
         self._desktop: WindowsDesktopDriver | None = None
+        self._background: Any = None
         self._browsers: dict[str, HumanBrowser] = {}
         self._pacing: PacingTable | None = None
         self._terminals: Any = None
@@ -159,6 +163,14 @@ class AutomationService:
     def _check_stop(self) -> None:
         if self._stop_flag.is_set():
             raise ActionError("stopped", "JARVIS was stopped by the user. Resume before starting new actions.")
+
+    def background(self) -> Any:
+        """K13 background input driver (lazy; tests inject a fake here)."""
+        if self._background is None:
+            from .background import BackgroundInput
+
+            self._background = BackgroundInput()
+        return self._background
 
     def desktop(self) -> WindowsDesktopDriver:
         with self._lock:
@@ -702,8 +714,80 @@ class AutomationService:
         cx = float(bounds["x"]) + float(bounds["width"]) / 2.0
         cy = float(bounds["y"]) + float(bounds["height"]) / 2.0
         gx, gy = pixel_to_grid(d.bounds(), cx, cy)
+        # K13: prefer a background click (no mouse move, no focus change) when the switch is on.
+        if self.enabled("K13"):
+            from .background import BackgroundError
+
+            try:
+                self.background().click(hwnd, gx, gy)
+                return "bg_click", info
+            except BackgroundError:
+                pass  # window messages did not work here; fall back to the physical click below
         d.click_grid(gx, gy)
         return "click", info
+
+    def _check_target_window(self, d: WindowsDesktopDriver, hwnd: int, method: str) -> None:
+        """H6: refuse a target window that matches the excluded-app list."""
+        try:
+            windows = d.list_windows(include_untitled=True)
+        except Exception:
+            windows = []
+        for window in windows:
+            if int(window.get("hwnd") or 0) == int(hwnd):
+                self._guard_check(window, method)
+                return
+
+    def _desktop_background(self, op: str, args: dict[str, Any], d: WindowsDesktopDriver, method: str) -> dict[str, Any]:
+        """K13: act on a window through background messages; the mouse and focus stay with the user."""
+        from .background import BackgroundError
+        from .uia import UiaError
+
+        hwnd = self._target_hwnd(args, d)
+        self._check_target_window(d, hwnd, method)
+        bg = self.background()
+        text = args.get("text")
+        try:
+            if op == "bg_click":
+                x, y = float(args.get("x", 500)), float(args.get("y", 500))
+                res = bg.click(hwnd, x, y, button=str(args.get("button") or "left"), double=bool(args.get("double") or args.get("clicks") == 2))
+                target = f"{x:g},{y:g}"
+            elif op == "bg_scroll":
+                x, y = float(args.get("x", 500)), float(args.get("y", 500))
+                notches = int(args.get("notches", args.get("dy", 3)))
+                res = bg.scroll(hwnd, x, y, notches)
+                target = f"{x:g},{y:g}"
+            elif op == "bg_key":
+                key = str(args.get("key") or args.get("keys") or "")
+                has_point = args.get("x") is not None and args.get("y") is not None
+                res = bg.key(hwnd, key, float(args["x"]) if has_point else None, float(args["y"]) if has_point else None)
+                target = key
+            elif str(args.get("name") or "").strip():
+                if not isinstance(text, str):
+                    raise DesktopError("bad_request", "bg_type needs args.text as a string.")
+                name = str(args.get("name")).strip()
+                try:
+                    index = int(args.get("index", 0))
+                except (TypeError, ValueError) as exc:
+                    raise DesktopError("bad_request", "index must be an integer.") from exc
+                try:
+                    info = self.uia().set_value(hwnd, name, text, args.get("role"), index)
+                except UiaError as exc:
+                    raise DesktopError(exc.code, exc.message) from exc
+                res = {"dispatch": "uia_value", "verified": True, "value": info.get("value"), "chars": len(text)}
+                target = name
+            else:
+                if not isinstance(text, str):
+                    raise DesktopError("bad_request", "bg_type needs args.text as a string.")
+                x, y = float(args.get("x", 500)), float(args.get("y", 500))
+                res = bg.type(hwnd, x, y, text)
+                target = f"{x:g},{y:g}"
+        except BackgroundError as exc:
+            raise DesktopError(exc.code, exc.message) from exc
+        out: dict[str, Any] = {"ok": True, "method": method, "target": target, "hwnd": hwnd, **res}
+        if not out.get("verified"):
+            out["verified"] = False
+            out["read_back"] = "not checked: messages were posted to the window; confirm with desktop.uia_tree or desktop.observe"
+        return out
 
     def _desktop_uia_type(self, d: WindowsDesktopDriver, args: dict[str, Any]) -> dict[str, Any]:
         from .uia import UiaError
@@ -752,6 +836,8 @@ class AutomationService:
         if feature and not self._feature(feature):
             raise ActionError("feature_disabled", f"The {feature} feature switch is off.")
         d = self.desktop()
+        if op in BG_OPS:
+            return self._desktop_background(op, args, d, method)
         if op == "focus":
             self._guard_check({"title": str(args.get("title_contains") or "")}, method)
         elif op in ("click", "double_click", "right_click", "move", "scroll", "press", "type", "uia_type", "uia_invoke", "dialog_answer", "screenshot"):

@@ -317,8 +317,8 @@ class LockH7Tests(unittest.TestCase):
 
 class FeatureRemainderTests(unittest.TestCase):
     def test_h6_and_h7_are_on_and_only_j2_and_j3_stay_off(self):
-        self.assertEqual(len(DEFAULT_FEATURES), 67)
-        self.assertEqual(sum(1 for v in DEFAULT_FEATURES.values() if v), 65)
+        self.assertEqual(len(DEFAULT_FEATURES), 69)
+        self.assertEqual(sum(1 for v in DEFAULT_FEATURES.values() if v), 67)
         self.assertEqual({k for k, v in DEFAULT_FEATURES.items() if not v}, {"J2", "J3"})
         self.assertTrue(DEFAULT_FEATURES["H6"])
         self.assertTrue(DEFAULT_FEATURES["H7"])

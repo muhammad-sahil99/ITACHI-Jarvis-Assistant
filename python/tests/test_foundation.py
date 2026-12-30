@@ -23,8 +23,8 @@ class FeatureStoreTests(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_defaults_match_the_audit(self):
-        self.assertEqual(len(DEFAULT_FEATURES), 67)
-        self.assertEqual(sum(1 for v in DEFAULT_FEATURES.values() if v), 65)  # all groups built; H6/H7 now on
+        self.assertEqual(len(DEFAULT_FEATURES), 69)
+        self.assertEqual(sum(1 for v in DEFAULT_FEATURES.values() if v), 67)  # all groups built; H6/H7 now on
         self.assertEqual(sum(1 for v in DEFAULT_FEATURES.values() if not v), 2)  # J2 (needs a certificate), J3 (needs a cloud service)
         self.assertTrue(DEFAULT_FEATURES["C1"])
         self.assertTrue(DEFAULT_FEATURES["A4"])
@@ -41,6 +41,8 @@ class FeatureStoreTests(unittest.TestCase):
         self.assertTrue(DEFAULT_FEATURES["K4"])
         self.assertTrue(DEFAULT_FEATURES["K8"])
         self.assertTrue(DEFAULT_FEATURES["K12"])
+        self.assertTrue(DEFAULT_FEATURES["K13"])  # OpenSkydive background input
+        self.assertTrue(DEFAULT_FEATURES["K14"])  # local Windows speech
         self.assertEqual(self.store.load(), DEFAULT_FEATURES)
         self.assertFalse(self.store.path.exists())  # reading does not create the file
 
@@ -84,7 +86,7 @@ class FeatureStoreTests(unittest.TestCase):
         self.assertTrue(merged["C1"])  # default filled in
         self.assertTrue(FeatureStore(self.home).is_enabled("A4"))
         saved = json.loads(self.store.path.read_text(encoding="utf-8"))
-        self.assertEqual(len(saved["features"]), 67)
+        self.assertEqual(len(saved["features"]), 69)
 
 
 class MigrationTests(unittest.TestCase):
@@ -200,7 +202,7 @@ class SidecarFoundationRouteTests(unittest.TestCase):
     def test_features_routes(self):
         out = self.disp.dispatch("features.get", {})
         self.assertEqual(out["version"], 1)
-        self.assertEqual(len(out["features"]), 67)
+        self.assertEqual(len(out["features"]), 69)
         self.assertTrue(out["features"]["A4"])
         self.assertTrue(out["features"]["E2"])
         self.assertTrue(out["features"]["F3"])

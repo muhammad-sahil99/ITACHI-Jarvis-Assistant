@@ -28,6 +28,34 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
+## OpenSkydive for Windows
+
+Technique and structure adapted for background desktop control and local speech: PostMessage background clicks, typing, keys and wheel to the target window, the self-activation focus guard, pairing a UIA `Value` fill with a read-back, and local speech recognition with the built-in Windows `System.Speech` recognizer (command grammar next to dictation, short end-silence timeout, confidence gate). The reference checkout `cyanseek/OpenSkydive-Windows` was cloned locally for study and is not distributed with this project.
+
+```
+MIT License
+
+Copyright (c) 2026 cyanseek
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
 ## ITACHI
 
 Style reference for the cockpit shell and the basis of the adapted installer/uninstaller in `src/Jarvis.Setup/Setup.cs` (MIT-licensed source only). The ITACHI name and its Sharingan/Mangekyō eye patterns are not MIT-licensed and are **not** used here. ITACHI's own NOTICE excludes its name and red eye patterns from its MIT licence; the reference checkout was consulted locally for study and is not distributed with this project.

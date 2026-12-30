@@ -38,6 +38,14 @@ proceeds. Nothing in this file is claimed as working.
   with a local fake OpenAI-compatible model, but not run inside the Windows app. The Usage view
   shows the report (task summary line and task grid, loaded by `UsageReportClient`), but the
   WinForms view was only compiled; it was not viewed on Windows.
+- **K13 background desktop input**: `automation/background.py` posts Win32 window messages and uses
+  UIA `Value` fill; the message logic, focus guard and service routes are tested on Linux with a fake
+  Win32 API, but the ctypes Win32 calls never ran on Windows. Posted input is not read back
+  (`verified: false`); only the UIA fill is verified.
+- **K14 local Windows speech**: `local_speech.py` runs a PowerShell `System.Speech` helper. The
+  arguments, script contents, confidence gate and error mapping are tested on Linux with a fake
+  runner; the helper was not run on Windows or with a real microphone, and the App MIC button
+  still uses the cloud `voice.transcribe`.
 - **K7 Business view**: the summary line, list picker, search, record grid, editor (add/change/delete),
   one-click steps (advance lead or order, make invoice from quote, mark invoice paid) and follow-ups
   list use `BusinessClient`, `BusinessActions` and `BusinessEditor`. The editor flow and quick steps
@@ -93,8 +101,8 @@ proceeds. Nothing in this file is claimed as working.
 ```bash
 export PATH="$HOME/.dotnet:$PATH"        # .NET SDK 10.0.405 is installed in ~/.dotnet
 PYTHONPATH=python python3 -m compileall -q python/jarvis_ai
-PYTHONPATH=python python3 -m unittest discover -s python/tests       # 253 tests, 6 skipped
-dotnet test tests/Jarvis.Core.Tests/Jarvis.Core.Tests.csproj          # 129 tests
+PYTHONPATH=python python3 -m unittest discover -s python/tests       # 288 tests, 6 skipped
+dotnet test tests/Jarvis.Core.Tests/Jarvis.Core.Tests.csproj          # 130 tests
 dotnet build src/Jarvis.App/Jarvis.App.csproj -p:EnableWindowsTargeting=true
 dotnet build src/Jarvis.Setup/Jarvis.Setup.csproj
 ```

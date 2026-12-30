@@ -12,6 +12,7 @@ public class ProductKTests
         {
             ["K1"] = true, ["K2"] = true, ["K3"] = true, ["K4"] = true, ["K5"] = true, ["K6"] = true,
             ["K7"] = true, ["K8"] = true, ["K9"] = true, ["K10"] = true, ["K11"] = true, ["K12"] = true,
+            ["K13"] = true, ["K14"] = true,
         };
         foreach (string id in disabled) map[id] = false;
         return new FeatureFlags(map);
@@ -25,7 +26,7 @@ public class ProductKTests
     public void K_group_switches_default_on_and_only_j2_j3_stay_off()
     {
         var defaults = new FeatureFlags();
-        foreach (string id in new[] { "K1", "K2", "K3", "K4", "K5", "K6", "K7", "K8", "K9", "K10", "K11", "K12" })
+        foreach (string id in new[] { "K1", "K2", "K3", "K4", "K5", "K6", "K7", "K8", "K9", "K10", "K11", "K12", "K13", "K14" })
             Assert.True(defaults.IsEnabled(id), id);
         foreach (string id in new[] { "J2", "J3" })
             Assert.False(defaults.IsEnabled(id), id);
@@ -87,5 +88,17 @@ public class ProductKTests
         string off = string.Join("\n", LlmAgentBrain.BuildMessages(ChefContext(), Flags("K4", "K10")).Select(m => m.Content));
         Assert.DoesNotContain("scheduler.due", off);
         Assert.DoesNotContain("phone.note", off);
+    }
+
+    [Fact]
+    public void K13_and_K14_guide_lines_appear_only_when_their_switch_is_on()
+    {
+        string on = string.Join("\n", LlmAgentBrain.BuildMessages(ChefContext(), Flags()).Select(m => m.Content));
+        Assert.Contains("desktop.bg_click", on);
+        Assert.Contains("desktop.bg_type", on);
+        Assert.Contains("voice.listen_local", on);
+        string off = string.Join("\n", LlmAgentBrain.BuildMessages(ChefContext(), Flags("K13", "K14")).Select(m => m.Content));
+        Assert.DoesNotContain("desktop.bg_click", off);
+        Assert.DoesNotContain("voice.listen_local", off);
     }
 }
