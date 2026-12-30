@@ -5,6 +5,15 @@ using Jarvis.Core.Bridge;
 
 namespace Jarvis.Core.Business;
 
+/// <summary>K7: one line item on a quote, invoice or order.</summary>
+public sealed class BusinessItem
+{
+    public string Description { get; set; } = "";
+    public double Qty { get; set; } = 1;
+    [JsonPropertyName("unit_price_usd")] public double UnitPriceUsd { get; set; }
+    [JsonPropertyName("line_total_usd")] public double LineTotalUsd { get; set; }
+}
+
 /// <summary>K7: one lead, quote, invoice or order from business.json. Missing fields stay empty.</summary>
 public sealed class BusinessRecord
 {
@@ -22,6 +31,12 @@ public sealed class BusinessRecord
     [JsonPropertyName("due_date")] public string DueDate { get; set; } = "";
     [JsonPropertyName("valid_until")] public string ValidUntil { get; set; } = "";
     public string Tracking { get; set; } = "";
+    public string Notes { get; set; } = "";
+    [JsonPropertyName("lead_id")] public string LeadId { get; set; } = "";
+    [JsonPropertyName("quote_id")] public string QuoteId { get; set; } = "";
+    [JsonPropertyName("invoice_id")] public string InvoiceId { get; set; } = "";
+    [JsonPropertyName("paid_at")] public double PaidAt { get; set; }
+    public List<BusinessItem> Items { get; set; } = new();
     [JsonPropertyName("updated_at")] public double UpdatedAt { get; set; }
 
     /// <summary>Lead name, or customer name, or the document number.</summary>
@@ -100,6 +115,14 @@ public sealed class BusinessClient
         return data.Deserialize<BusinessSummary>(BridgeClient.Json) ?? new BusinessSummary();
     }
 
+    /// <summary>Reads the saved record from a business.save reply; a reply with no record is an error.</summary>
+    public static BusinessRecord ParseSaved(JsonElement data)
+    {
+        if (data.ValueKind != JsonValueKind.Object || !data.TryGetProperty("record", out var record) || record.ValueKind != JsonValueKind.Object)
+            throw new BridgeException("bad_business", "The business save reply has no record.");
+        return record.Deserialize<BusinessRecord>(BridgeClient.Json) ?? new BusinessRecord();
+    }
+
     public async Task<BusinessListResult> ListAsync(string kind, string status = "", int limit = 100, CancellationToken ct = default)
     {
         var r = await _bridge.CallAsync("business.list", new Dictionary<string, object?> { ["kind"] = kind, ["status"] = status, ["limit"] = limit }, TimeSpan.FromSeconds(20), ct).ConfigureAwait(false);
@@ -116,6 +139,12 @@ public sealed class BusinessClient
     {
         var r = await _bridge.CallAsync("business.summary", new { }, TimeSpan.FromSeconds(20), ct).ConfigureAwait(false);
         return ParseSummary(r);
+    }
+
+    public async Task<BusinessRecord> SaveAsync(string kind, IReadOnlyDictionary<string, object?> record, CancellationToken ct = default)
+    {
+        var r = await _bridge.CallAsync("business.save", new Dictionary<string, object?> { ["kind"] = kind, ["record"] = record }, TimeSpan.FromSeconds(20), ct).ConfigureAwait(false);
+        return ParseSaved(r);
     }
 
     public async Task DeleteAsync(string kind, string id, CancellationToken ct = default)

@@ -86,6 +86,103 @@ public class BusinessK7Tests
     }
 
     [Fact]
+    public void Business_actions_build_save_payloads_and_parse_item_lines()
+    {
+        // Item lines for the editor: one item per line, description | qty | price.
+        string text = BusinessActions.ItemsText(new[]
+        {
+            new BusinessItem { Description = "Audit", Qty = 2, UnitPriceUsd = 125.25 },
+            new BusinessItem { Description = "On-site visit", Qty = 1.5, UnitPriceUsd = 80 },
+        });
+        Assert.Equal("Audit | 2 | 125.25\r\nOn-site visit | 1.5 | 80.00", text);
+        Assert.True(BusinessActions.TryParseItems(text, out var parsed, out string error));
+        Assert.Equal("", error);
+        Assert.Equal(2, parsed.Count);
+        Assert.Equal("Audit", parsed[0].Description);
+        Assert.Equal(2, parsed[0].Qty, 4);
+        Assert.Equal(125.25, parsed[0].UnitPriceUsd, 4);
+        Assert.Equal(250.5, parsed[0].LineTotalUsd, 4);
+        Assert.Equal(120, parsed[1].LineTotalUsd, 4);
+
+        // Bad lines never reach the store: the screen shows the message instead.
+        Assert.False(BusinessActions.TryParseItems("", out _, out error));
+        Assert.Contains("at least one item line", error);
+        Assert.False(BusinessActions.TryParseItems("Audit only", out _, out error));
+        Assert.Contains("description | quantity | price", error);
+        Assert.False(BusinessActions.TryParseItems("Audit | zero | 10", out _, out error));
+        Assert.Contains("Quantity", error);
+        Assert.False(BusinessActions.TryParseItems("Audit | 2 | -5", out _, out error));
+        Assert.Contains("Price", error);
+        Assert.False(BusinessActions.TryParseItems(" | 2 | 5", out _, out error));
+        Assert.Contains("description", error);
+
+        // Quick steps follow the fixed status lists.
+        Assert.Equal("contacted", BusinessActions.NextLeadStage("new"));
+        Assert.Equal("qualified", BusinessActions.NextLeadStage("contacted"));
+        Assert.Equal("won", BusinessActions.NextLeadStage("qualified"));
+        Assert.Null(BusinessActions.NextLeadStage("won"));
+        Assert.Null(BusinessActions.NextLeadStage("lost"));
+        Assert.Equal("paid", BusinessActions.NextOrderStatus("placed"));
+        Assert.Equal("shipped", BusinessActions.NextOrderStatus("paid"));
+        Assert.Equal("delivered", BusinessActions.NextOrderStatus("shipped"));
+        Assert.Null(BusinessActions.NextOrderStatus("delivered"));
+        Assert.Null(BusinessActions.NextOrderStatus("cancelled"));
+        Assert.Equal("2027-01-13", BusinessActions.DefaultDueDate(new DateTime(2026, 12, 30)));
+
+        // A new lead has no id; an edit keeps the id and every field the screen does not show.
+        var newLead = BusinessActions.LeadPayload(null, "Ada Lovelace", "ada@example.com", "referral", "new", 1200, "2027-01-02", "wants a quote");
+        Assert.False(newLead.ContainsKey("id"));
+        Assert.Equal("referral", newLead["source"]);
+        var existingLead = new BusinessRecord { Id = "l1", Name = "Ada Lovelace", Contact = "ada@example.com", Source = "referral", Stage = "qualified", ValueUsd = 1200, NextFollowUp = "2027-01-02", Notes = "wants a quote" };
+        var advanced = BusinessActions.AdvanceLead(existingLead, BusinessActions.NextLeadStage(existingLead.Stage)!);
+        Assert.Equal("l1", advanced["id"]);
+        Assert.Equal("won", advanced["stage"]);
+        Assert.Equal("referral", advanced["source"]);
+        Assert.Equal("ada@example.com", advanced["contact"]);
+        Assert.Equal(1200.0, advanced["value_usd"]);
+        Assert.Equal("wants a quote", advanced["notes"]);
+
+        // A quote becomes an invoice with the same customer and items, a draft status and a quote link.
+        var quote = new BusinessRecord
+        {
+            Id = "q1", Number = "Q-2026-0001", Customer = "Northwind", Status = "accepted", ValidUntil = "2027-01-05",
+            Items = new() { new BusinessItem { Description = "Audit", Qty = 2, UnitPriceUsd = 125.25, LineTotalUsd = 250.5 } },
+        };
+        var invoice = BusinessActions.InvoiceFromQuote(quote, "2027-01-13");
+        Assert.Equal("Northwind", invoice["customer"]);
+        Assert.Equal("draft", invoice["status"]);
+        Assert.Equal("2027-01-13", invoice["due_date"]);
+        Assert.Equal("q1", invoice["quote_id"]);
+        Assert.Equal("From quote Q-2026-0001", invoice["notes"]);
+        Assert.False(invoice.ContainsKey("id"));
+        var invoiceItems = Assert.IsType<List<Dictionary<string, object?>>>(invoice["items"]);
+        Assert.Equal("Audit", invoiceItems[0]["description"]);
+        Assert.Equal(2.0, invoiceItems[0]["qty"]);
+        Assert.Equal(125.25, invoiceItems[0]["unit_price_usd"]);
+
+        // Marking paid changes only the status and keeps the id, date, quote link and items.
+        var savedInvoice = new BusinessRecord { Id = "i1", Number = "INV-2026-0001", Customer = "Northwind", Status = "sent", DueDate = "2027-01-13", QuoteId = "q1", Notes = "From quote Q-2026-0001", Items = quote.Items };
+        var paid = BusinessActions.InvoicePaid(savedInvoice);
+        Assert.Equal("i1", paid["id"]);
+        Assert.Equal("paid", paid["status"]);
+        Assert.Equal("2027-01-13", paid["due_date"]);
+        Assert.Equal("q1", paid["quote_id"]);
+        Assert.Equal("Northwind", paid["customer"]);
+
+        // An order step keeps the tracking and invoice link; orders send no free notes.
+        var order = new BusinessRecord { Id = "o1", Customer = "Northwind", Status = "placed", Tracking = "TRK-9", InvoiceId = "i1", Items = quote.Items };
+        var shipped = BusinessActions.AdvanceOrder(order, "shipped");
+        Assert.Equal("o1", shipped["id"]);
+        Assert.Equal("shipped", shipped["status"]);
+        Assert.Equal("TRK-9", shipped["tracking"]);
+        Assert.Equal("i1", shipped["invoice_id"]);
+
+        // A save reply without a record is an error, not an empty record.
+        using var noRecord = JsonDocument.Parse("{\"ok\":true}");
+        Assert.Throws<BridgeException>(() => BusinessClient.ParseSaved(noRecord.RootElement));
+    }
+
+    [Fact]
     public async Task Real_sidecar_business_records_read_back_through_the_client()
     {
         string home = TestWorkspace.TempDir("k7-business");
@@ -183,5 +280,111 @@ public class BusinessK7Tests
         // The records live in business.json on this machine.
         Assert.True(File.Exists(Path.Combine(home, "business.json")));
         Assert.Contains("\"customer\": \"Northwind\"", File.ReadAllText(Path.Combine(home, "business.json")));
+    }
+
+    [Fact]
+    public async Task Real_sidecar_editor_payloads_save_advance_and_convert_records()
+    {
+        string home = TestWorkspace.TempDir("k7-editor");
+        var options = new BridgeOptions
+        {
+            FileName = "python3",
+            Arguments = "-m jarvis_ai.sidecar",
+            WorkingDirectory = TestWorkspace.RepoRoot,
+            Environment = new Dictionary<string, string?>
+            {
+                ["PYTHONPATH"] = Path.Combine(TestWorkspace.RepoRoot, "python"),
+                ["JARVIS_HOME"] = home,
+                ["PYTHONDONTWRITEBYTECODE"] = "1",
+                ["PYTHONUNBUFFERED"] = "1",
+            },
+        };
+        await using var bridge = BridgeClient.Start(options);
+        await bridge.InitializeAsync();
+        var client = new BusinessClient(bridge);
+
+        // NEW lead from the editor's fields, saved through the same client the screen uses.
+        var leadPayload = BusinessActions.LeadPayload(null, "Ada Lovelace", "ada@example.com", "referral", "new", 1200, "2020-01-01", "wants a quote");
+        var lead = await client.SaveAsync("leads", leadPayload);
+        Assert.NotEmpty(lead.Id);
+        Assert.Equal("Ada Lovelace", lead.Name);
+        Assert.Equal("referral", lead.Source);
+        Assert.Equal("new", lead.State);
+        Assert.Equal(1200, lead.ValueUsd, 4);
+        Assert.Equal("wants a quote", lead.Notes);
+
+        // ADVANCE STAGE keeps source, contact, value and notes.
+        var moved = await client.SaveAsync("leads", BusinessActions.AdvanceLead(lead, BusinessActions.NextLeadStage(lead.State)!));
+        Assert.Equal(lead.Id, moved.Id);
+        Assert.Equal("contacted", moved.State);
+        Assert.Equal("referral", moved.Source);
+        Assert.Equal("ada@example.com", moved.Contact);
+        Assert.Equal("wants a quote", moved.Notes);
+
+        // A new quote typed in the editor: item lines are parsed before save.
+        Assert.True(BusinessActions.TryParseItems("Audit | 2 | 125.25\r\nOn-site visit | 1 | 80", out var items, out _));
+        var quotePayload = BusinessActions.DocumentPayload("quotes", null, "Northwind", "sent", "2027-01-05", "", "annual check", items);
+        var quote = await client.SaveAsync("quotes", quotePayload);
+        Assert.StartsWith("Q-", quote.Number);
+        Assert.Equal("sent", quote.State);
+        Assert.Equal(2, quote.Items.Count);
+        Assert.Equal(330.5, quote.TotalUsd, 4);
+        Assert.Equal("annual check", quote.Notes);
+        Assert.Equal("2027-01-05", quote.ValidUntil);
+
+        // Editing the quote keeps its id and number and changes the status.
+        var accepted = await client.SaveAsync("quotes", BusinessActions.DocumentPayload("quotes", quote, "Northwind", "accepted", "2027-01-05", "", "annual check", quote.Items));
+        Assert.Equal(quote.Id, accepted.Id);
+        Assert.Equal(quote.Number, accepted.Number);
+        Assert.Equal("accepted", accepted.State);
+
+        // MAKE INVOICE: the quote becomes a draft invoice linked to the quote.
+        var invoice = await client.SaveAsync("invoices", BusinessActions.InvoiceFromQuote(accepted, BusinessActions.DefaultDueDate(new DateTime(2026, 12, 30))));
+        Assert.StartsWith("INV-", invoice.Number);
+        Assert.Equal("draft", invoice.State);
+        Assert.Equal("Northwind", invoice.Customer);
+        Assert.Equal(accepted.Id, invoice.QuoteId);
+        Assert.Equal("2027-01-13", invoice.DueDate);
+        Assert.Equal(2, invoice.Items.Count);
+        Assert.Equal(330.5, invoice.TotalUsd, 4);
+        Assert.Contains("Q-", invoice.Notes);
+
+        // The lists now show the same converted records.
+        Assert.Equal(1, (await client.ListAsync("invoices")).Count);
+        var invoiceRow = (await client.ListAsync("invoices")).Records.Single(r => r.Id == invoice.Id);
+        Assert.Equal(invoice.QuoteId, invoiceRow.QuoteId);
+        Assert.Equal(2, invoiceRow.Items.Count);
+        Assert.Equal("annual check", (await client.ListAsync("quotes")).Records.Single(r => r.Id == quote.Id).Notes);
+
+        // MARK PAID: status becomes paid, paid_at is set and the due date and items stay.
+        Assert.Equal(0, (await client.SummaryAsync()).UnpaidInvoices);
+        var sent = await client.SaveAsync("invoices", BusinessActions.DocumentPayload("invoices", invoice, invoice.Customer, "sent", invoice.DueDate, "", invoice.Notes, invoice.Items));
+        Assert.Equal("sent", sent.State);
+        Assert.Equal(1, (await client.SummaryAsync()).UnpaidInvoices);
+        Assert.Equal(330.5, (await client.SummaryAsync()).UnpaidTotalUsd, 4);
+        var paid = await client.SaveAsync("invoices", BusinessActions.InvoicePaid(sent));
+        Assert.Equal(sent.Id, paid.Id);
+        Assert.Equal(sent.Number, paid.Number);
+        Assert.Equal("paid", paid.State);
+        Assert.True(paid.PaidAt > 0);
+        Assert.Equal(invoice.QuoteId, paid.QuoteId);
+        Assert.Equal(330.5, paid.TotalUsd, 4);
+        Assert.Equal(0, (await client.SummaryAsync()).UnpaidInvoices);
+
+        // An order from the editor: ADVANCE ORDER moves placed to paid and keeps tracking.
+        var orderPayload = BusinessActions.DocumentPayload("orders", null, "Northwind", "placed", "", "TRK-9", "", items);
+        var order = await client.SaveAsync("orders", orderPayload);
+        Assert.StartsWith("ORD-", order.Number);
+        Assert.Equal("placed", order.State);
+        Assert.Equal("TRK-9", order.Tracking);
+        var nextOrder = await client.SaveAsync("orders", BusinessActions.AdvanceOrder(order, BusinessActions.NextOrderStatus(order.State)!));
+        Assert.Equal(order.Id, nextOrder.Id);
+        Assert.Equal("paid", nextOrder.State);
+        Assert.Equal("TRK-9", nextOrder.Tracking);
+
+        // A lead with no name fails with a clear sidecar message; nothing was saved.
+        var bad = await Assert.ThrowsAsync<BridgeException>(() => client.SaveAsync("leads", BusinessActions.LeadPayload(null, "  ", "", "", "new", 0, "", "")));
+        Assert.Contains("name", bad.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(1, (await client.ListAsync("leads")).Count);
     }
 }
