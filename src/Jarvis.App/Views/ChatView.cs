@@ -127,8 +127,10 @@ internal sealed class ChatView : UserControl
         if (IsDisposed) return;
         if (InvokeRequired) { try { BeginInvoke(new Action(OnVoiceChanged)); } catch { } return; }
         bool on = _voice.Enabled;
-        _mic.Enabled = on && !_voice.IsBusy && !_busy;
-        _mic.Text = _voice.IsRecording ? "STOP" : "MIC";
+        // K14: during local listening the MIC shows STOP and stays enabled so it cancels the call.
+        bool localStop = _voice.IsLocalListening;
+        _mic.Enabled = on && !_busy && (!_voice.IsBusy || localStop);
+        _mic.Text = _voice.IsRecording || localStop ? "STOP" : "MIC";
         _voiceToggle.Enabled = on && !_voice.IsBusy;
         _voiceToggle.Text = !on ? "VOICE OFF" : _voice.AutoSpeak ? "VOICE ON" : "VOICE OFF";
         string voiceLine = !on ? "Voice is off (switch F1)."
@@ -143,7 +145,18 @@ internal sealed class ChatView : UserControl
 
     private async Task MicAsync()
     {
-        if (_busy || !_voice.Enabled || _voice.IsBusy) return;
+        if (_busy || !_voice.Enabled) return;
+        if (_voice.IsLocalListening)
+        {
+            if (_voice.CancelListening())
+            {
+                _log("voice", "Local listening was stopped.");
+                _status("Voice input was stopped.");
+            }
+            OnVoiceChanged();
+            return;
+        }
+        if (_voice.IsBusy) return;
         if (_voice.IsRecording)
         {
             _mic.Enabled = false;
@@ -169,10 +182,15 @@ internal sealed class ChatView : UserControl
         }
         // K14: local Windows speech first; the controller falls back to cloud recording.
         _mic.Enabled = false;
-        _status(_voice.LocalSpeech ? "Listening with the Windows speech recognizer. Speak now." : "Starting the microphone. Speak now.");
+        _status(_voice.LocalSpeech ? "Listening with the Windows speech recognizer. Press STOP to stop. Speak now." : "Starting the microphone. Speak now.");
         var outcome = await _voice.ListenAsync();
         if (IsDisposed) return;
-        if (!string.IsNullOrWhiteSpace(outcome.Text))
+        if (outcome.Cancelled)
+        {
+            _log("voice", "Local listening was stopped.");
+            _status("Voice input was stopped.");
+        }
+        else if (!string.IsNullOrWhiteSpace(outcome.Text))
         {
             string text = outcome.Text!.Trim();
             _input.Text = string.IsNullOrWhiteSpace(_input.Text) ? text : _input.Text.TrimEnd() + " " + text;
@@ -348,9 +366,9 @@ internal sealed class ChatView : UserControl
         bool teamWorking = agents.Any(a => a.Role != AgentRoles.Chef && (a.IsBusy || a.State == "WaitingOnAgent"));
         _core.EffectsOn = _runtime.Features.IsEnabled("F2");
         _core.VoiceLevel = _voice.Level;
-        _core.Mood = _voice.IsSpeaking || _voice.IsRecording ? Mood.Busy : (_busy || (chef?.IsBusy ?? false) || teamWorking ? Mood.Busy : Mood.Idle);
-        _core.Headline = _voice.IsRecording ? "LISTENING" : _voice.IsSpeaking ? "SPEAKING" : (_busy || (chef?.IsBusy ?? false) ? "PROCESSING" : teamWorking ? (waiting != null ? "WAITING ON AGENT" : "TEAM ACTIVE") : "STANDING BY");
-        _core.Subline = _voice.IsRecording ? "Press STOP to finish" : _voice.IsSpeaking ? "Press MIC to interrupt" : waiting != null ? $"Waiting on {waiting.Name} → {waiting.WaitingOn}" : teamWorking ? "Agents are working in parallel" : "JARVIS · local first";
+        _core.Mood = _voice.IsSpeaking || _voice.IsListening ? Mood.Busy : (_busy || (chef?.IsBusy ?? false) || teamWorking ? Mood.Busy : Mood.Idle);
+        _core.Headline = _voice.IsListening ? "LISTENING" : _voice.IsSpeaking ? "SPEAKING" : (_busy || (chef?.IsBusy ?? false) ? "PROCESSING" : teamWorking ? (waiting != null ? "WAITING ON AGENT" : "TEAM ACTIVE") : "STANDING BY");
+        _core.Subline = _voice.IsListening ? "Press STOP to finish" : _voice.IsSpeaking ? "Press MIC to interrupt" : waiting != null ? $"Waiting on {waiting.Name} → {waiting.WaitingOn}" : teamWorking ? "Agents are working in parallel" : "JARVIS · local first";
         _core.Invalidate();
     }
 }

@@ -17,9 +17,10 @@ internal sealed class VoiceController
     private readonly SoundBank _sounds;
     private bool _available, _sttAvailable, _autoSpeak;
     private string _voiceName = "", _sttModel = "", _note = "";
-    private bool _speaking, _listening, _recording, _busy;
+    private bool _speaking, _listening, _recording, _busy, _localListening;
     private int _speakSerial;
     private string _recordingPath = "";
+    private CancellationTokenSource? _listenCts;
 
     public VoiceController(AppRuntime runtime, SoundBank sounds)
     {
@@ -41,6 +42,8 @@ internal sealed class VoiceController
     public bool IsSpeaking => _speaking;
     public bool IsListening => _listening;
     public bool IsRecording => _recording;
+    /// <summary>K14: the local Windows recognizer is listening now; STOP can cancel it.</summary>
+    public bool IsLocalListening => _localListening;
     public bool IsBusy => _busy;
 
     /// <summary>0..1 level for the HUD; it rises while JARVIS speaks or listens.</summary>
@@ -114,6 +117,12 @@ internal sealed class VoiceController
             VoiceIo.StopPlayback();
             _speaking = false;
             Notify();
+        }
+        // K14: cancelling during local listening stops the recognizer call and skips the cloud fallback.
+        if (_localListening)
+        {
+            _localListening = false;
+            try { _listenCts?.Cancel(); } catch { }
         }
         // H6: closing or interrupting must not leave the microphone indicator on.
         if (_recording || _listening)
@@ -206,17 +215,20 @@ internal sealed class VoiceController
         if (_recording) return new VoiceInputOutcome { Error = "The microphone is already recording." };
         _busy = true;
         bool local = LocalSpeech;
-        if (local) { _listening = true; Notify(); }
+        var cts = new CancellationTokenSource();
+        _listenCts = cts;
+        if (local) { _listening = true; _localListening = true; Notify(); }
         try
         {
             bool cloud = SttAvailable;
             var outcome = await VoiceInputRouter.ListenAsync(
                 localEnabled: local,
-                local: ListenOnPcAsync,
+                local: () => ListenOnPcAsync(cts.Token),
                 cloudAvailable: cloud,
                 startCloudRecording: localError =>
                 {
                     // K14 failed; use the cloud route: record with MCI, then STOP calls voice.transcribe.
+                    _localListening = false;
                     Interrupt();
                     string recordError = VoiceIo.StartRecording();
                     if (recordError.Length > 0) return (false, recordError);
@@ -226,25 +238,43 @@ internal sealed class VoiceController
                     _recordingPath = Path.Combine(_runtime.Home, "voice", "input-" + DateTime.Now.ToString("yyyyMMdd-HHmmss") + ".wav");
                     _sounds.Play("listen");
                     return (true, null);
-                }).ConfigureAwait(true);
+                },
+                cancel: cts.Token).ConfigureAwait(true);
             // Cloud speech may become ready after the first status refresh.
             if (!cloud && outcome.Error == VoiceInputRouter.CloudNeedsKey) _ = RefreshAsync();
             return outcome;
         }
         finally
         {
+            _localListening = false;
+            if (ReferenceEquals(_listenCts, cts)) _listenCts = null;
+            cts.Dispose();
             if (!_recording) _listening = false;
             _busy = false;
             Notify();
         }
     }
 
+    /// <summary>
+    /// K14: STOP during local listening. Cancels the pending voice.listen_local call so the
+    /// MIC stops at once, and keeps the cloud fallback off. Returns false when local was not listening.
+    /// </summary>
+    public bool CancelListening()
+    {
+        if (!_localListening) return false;
+        _localListening = false;
+        _listening = false;
+        try { _listenCts?.Cancel(); } catch { }
+        Notify();
+        return true;
+    }
+
     /// <summary>K14: one short request recognised on this PC by the built-in Windows recognizer.</summary>
-    private async Task<(string? Text, string? Error)> ListenOnPcAsync()
+    private async Task<(string? Text, string? Error)> ListenOnPcAsync(CancellationToken ct)
     {
         try
         {
-            var data = await _runtime.Bridge.CallAsync("voice.listen_local", new Dictionary<string, object?> { ["seconds"] = 8 }, TimeSpan.FromSeconds(60)).ConfigureAwait(true);
+            var data = await _runtime.Bridge.CallAsync("voice.listen_local", new Dictionary<string, object?> { ["seconds"] = 8 }, TimeSpan.FromSeconds(60), ct).ConfigureAwait(true);
             string text = Str(data, "text").Trim();
             bool heard = data.ValueKind == JsonValueKind.Object && data.TryGetProperty("heard", out var h) && h.ValueKind == JsonValueKind.True;
             bool accepted = data.ValueKind == JsonValueKind.Object && data.TryGetProperty("accepted", out var a) && a.ValueKind == JsonValueKind.True;
@@ -252,6 +282,10 @@ internal sealed class VoiceController
             if (!heard) return (null, "The local Windows recognizer heard nothing.");
             if (!accepted) return (null, "The local Windows recognizer was not sure of the words.");
             return (null, "The local Windows recognizer returned no text.");
+        }
+        catch (OperationCanceledException)
+        {
+            return (null, "Local Windows speech was stopped.");
         }
         catch (BridgeException e)
         {

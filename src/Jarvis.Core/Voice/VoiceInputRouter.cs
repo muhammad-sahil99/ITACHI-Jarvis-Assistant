@@ -11,6 +11,8 @@ public sealed class VoiceInputOutcome
     public string? LocalError { get; init; }
     /// <summary>True when the cloud route started recording; the user presses STOP to transcribe.</summary>
     public bool CloudRecording { get; init; }
+    /// <summary>True when the user pressed STOP while the local recognizer was listening; no cloud fallback ran.</summary>
+    public bool Cancelled { get; init; }
     /// <summary>Routes that were attempted, in order.</summary>
     public IReadOnlyList<string> Tried { get; init; } = Array.Empty<string>();
 }
@@ -31,20 +33,30 @@ public static class VoiceInputRouter
         bool localEnabled,
         Func<Task<(string? Text, string? Error)>> local,
         bool cloudAvailable,
-        Func<string?, (bool Started, string? Error)> startCloudRecording)
+        Func<string?, (bool Started, string? Error)> startCloudRecording,
+        CancellationToken cancel = default)
     {
         var tried = new List<string>();
         string? localError = null;
+        if (cancel.IsCancellationRequested)
+            return new VoiceInputOutcome { Route = NoRoute, Cancelled = true, Tried = tried };
         if (localEnabled)
         {
             tried.Add(LocalRoute);
             try
             {
                 var (text, error) = await local();
+                // STOP pressed while local was listening: stop here, never fall back to cloud.
+                if (cancel.IsCancellationRequested)
+                    return new VoiceInputOutcome { Route = NoRoute, Cancelled = true, Tried = tried };
                 string clean = (text ?? "").Trim();
                 if (clean.Length > 0)
                     return new VoiceInputOutcome { Route = LocalRoute, Text = clean, Tried = tried };
                 localError = string.IsNullOrWhiteSpace(error) ? "The local recognizer returned no text." : error;
+            }
+            catch (OperationCanceledException) when (cancel.IsCancellationRequested)
+            {
+                return new VoiceInputOutcome { Route = NoRoute, Cancelled = true, Tried = tried };
             }
             catch (Exception e)
             {

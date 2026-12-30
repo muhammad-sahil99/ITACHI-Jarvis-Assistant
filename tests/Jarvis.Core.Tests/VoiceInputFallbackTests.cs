@@ -147,6 +147,77 @@ public class VoiceInputFallbackTests
     }
 
     [Fact]
+    public async Task Stop_during_local_listening_cancels_and_does_not_fall_back_to_cloud()
+    {
+        var started = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource<(string?, string?)>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var cts = new CancellationTokenSource();
+        bool cloudCalled = false;
+        var task = VoiceInputRouter.ListenAsync(
+            localEnabled: true,
+            local: async () =>
+            {
+                started.TrySetResult(true);
+                using (cts.Token.Register(() => release.TrySetCanceled()))
+                    return await release.Task;
+            },
+            cloudAvailable: true,
+            startCloudRecording: _ => { cloudCalled = true; return (true, null); },
+            cancel: cts.Token);
+        await started.Task;
+        Assert.False(task.IsCompleted);
+
+        cts.Cancel();
+        var outcome = await task;
+
+        Assert.True(outcome.Cancelled);
+        Assert.Equal("none", outcome.Route);
+        Assert.False(outcome.CloudRecording);
+        Assert.False(cloudCalled);
+        Assert.Equal(new[] { "local" }, outcome.Tried);
+        Assert.Null(outcome.Text);
+        Assert.Null(outcome.Error);
+    }
+
+    [Fact]
+    public async Task Stop_when_local_throws_cancellation_stops_without_cloud_fallback()
+    {
+        using var cts = new CancellationTokenSource();
+        cts.Cancel();
+        bool cloudCalled = false;
+        var outcome = await VoiceInputRouter.ListenAsync(
+            localEnabled: true,
+            local: () => throw new OperationCanceledException(),
+            cloudAvailable: true,
+            startCloudRecording: _ => { cloudCalled = true; return (true, null); },
+            cancel: cts.Token);
+
+        Assert.True(outcome.Cancelled);
+        Assert.Equal("none", outcome.Route);
+        Assert.False(cloudCalled);
+        Assert.Empty(outcome.Tried);
+        Assert.Null(outcome.Error);
+    }
+
+    [Fact]
+    public async Task Stop_after_local_finished_with_text_returns_cancelled_not_text()
+    {
+        using var cts = new CancellationTokenSource();
+        bool cloudCalled = false;
+        var outcome = await VoiceInputRouter.ListenAsync(
+            localEnabled: true,
+            local: () => { cts.Cancel(); return Task.FromResult<(string?, string?)>(("open business", null)); },
+            cloudAvailable: true,
+            startCloudRecording: _ => { cloudCalled = true; return (true, null); },
+            cancel: cts.Token);
+
+        Assert.True(outcome.Cancelled);
+        Assert.Equal("none", outcome.Route);
+        Assert.Null(outcome.Text);
+        Assert.False(cloudCalled);
+    }
+
+    [Fact]
     public void Mic_button_is_wired_to_local_first_with_cloud_fallback()
     {
         string voice = Read("src", "Jarvis.App", "VoiceController.cs");
@@ -155,9 +226,16 @@ public class VoiceInputFallbackTests
         Assert.Contains("VoiceInputRouter.ListenAsync", voice);
         Assert.Contains("VoiceIo.StartRecording()", voice);
         Assert.Contains("LocalSpeech", voice);
+        Assert.Contains("CancelListening()", voice);
+        Assert.Contains("IsLocalListening", voice);
+        Assert.Contains("voice.listen_local\", new Dictionary<string, object?> { [\"seconds\"] = 8 }, TimeSpan.FromSeconds(60), ct)", voice);
         string chat = Read("src", "Jarvis.App", "Views", "ChatView.cs");
         Assert.Contains("_voice.ListenAsync()", chat);
         Assert.Contains("outcome.CloudRecording", chat);
+        Assert.Contains("_voice.IsLocalListening", chat);
+        Assert.Contains("_voice.CancelListening()", chat);
+        Assert.Contains("STOP", chat);
+        Assert.Contains("outcome.Cancelled", chat);
         Assert.DoesNotContain("_voice.StartListening()", chat);
     }
 }

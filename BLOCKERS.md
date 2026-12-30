@@ -45,7 +45,7 @@ proceeds. Nothing in this file is claimed as working.
 - **K14 local Windows speech**: `local_speech.py` runs a PowerShell `System.Speech` helper. The
   arguments, script contents, confidence gate and error mapping are tested on Linux with a fake
   runner; the helper was not run on Windows or with a real microphone. The App MIC button tries
-  `voice.listen_local` first and falls back to cloud recording (`voice.transcribe`) through
+  `voice.listen_local` first (STOP cancels the local call and skips the cloud fallback) and falls back to cloud recording (`voice.transcribe`) through
   `VoiceInputRouter`, which is tested with fakes only; the button flow was not run in the app.
 - **K7 Business view**: the summary line, list picker, search, record grid, editor (add/change/delete),
   one-click steps (advance lead or order, make invoice from quote, mark invoice paid) and follow-ups
@@ -103,7 +103,7 @@ proceeds. Nothing in this file is claimed as working.
 export PATH="$HOME/.dotnet:$PATH"        # .NET SDK 10.0.405 is installed in ~/.dotnet
 PYTHONPATH=python python3 -m compileall -q python/jarvis_ai
 PYTHONPATH=python python3 -m unittest discover -s python/tests       # 288 tests, 6 skipped
-dotnet test tests/Jarvis.Core.Tests/Jarvis.Core.Tests.csproj          # 142 tests
+dotnet test tests/Jarvis.Core.Tests/Jarvis.Core.Tests.csproj          # 145 tests
 dotnet build src/Jarvis.App/Jarvis.App.csproj -p:EnableWindowsTargeting=true
 dotnet build src/Jarvis.Setup/Jarvis.Setup.csproj
 ```
