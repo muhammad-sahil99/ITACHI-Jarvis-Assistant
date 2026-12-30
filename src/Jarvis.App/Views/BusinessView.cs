@@ -1,4 +1,3 @@
-using System.Globalization;
 using Jarvis.App.Ui;
 using Jarvis.Core.Bridge;
 using Jarvis.Core.Business;
@@ -10,7 +9,9 @@ namespace Jarvis.App.Views;
 /// invoices, orders or due follow-ups, with search. The editor below the grid
 /// adds, changes and removes records in business.json, and gives each list one
 /// quick step: advance a lead or an order, make an invoice from a quote, or mark
-/// an invoice paid. No payment is taken and no document is sent.
+/// an invoice paid. The field rules, quick steps and search live in
+/// <see cref="BusinessEditor"/> (Core) so tests can run them without WinForms.
+/// No payment is taken and no document is sent.
 /// </summary>
 internal sealed class BusinessView : UserControl
 {
@@ -33,6 +34,7 @@ internal sealed class BusinessView : UserControl
     private readonly AppRuntime _runtime;
     private readonly Action<string, string> _log;
     private readonly Action<string> _status;
+    private readonly BusinessEditor _form = new();
     private readonly DataGridView _grid = new();
     private readonly ComboBox _kindBox = new();
     private readonly TextBox _search = new();
@@ -61,7 +63,6 @@ internal sealed class BusinessView : UserControl
     private readonly GlowButton _delete;
     private readonly RowStyle _editorRow;
 
-    private BusinessRecord? _editing;
     private List<BusinessRecord> _records = new();
     private string _kind = "leads";
     private string _followUpDay = "";
@@ -177,6 +178,7 @@ internal sealed class BusinessView : UserControl
 
         _followUps = false;
         _kind = "leads";
+        _form.StartNew("leads", DateTime.Today);
         ConfigureEditor();
         RefreshEnabled();
         _ = RefreshAsync();
@@ -252,9 +254,9 @@ internal sealed class BusinessView : UserControl
         var option = _kindBox.SelectedItem as KindOption ?? Kinds[0];
         _followUps = option.FollowUps;
         _kind = option.Kind;
-        _editing = null;
         _editorRow.Height = _followUps ? 0 : 236;
         _editor.Visible = !_followUps;
+        _form.StartNew(_kind, DateTime.Today);
         ConfigureEditor();
         await RefreshAsync();
     }
@@ -328,20 +330,15 @@ internal sealed class BusinessView : UserControl
         try
         {
             _grid.Rows.Clear();
-            string q = _search.Text.Trim().ToLowerInvariant();
-            foreach (var row in _records)
+            foreach (var row in BusinessEditor.Rows(_records, _followUps, _search.Text, _followUpDay))
             {
-                string[] cells = _followUps
-                    ? new[] { "—", row.Name, "follow-up", "—", row.NextFollowUp.Length > 0 ? row.NextFollowUp : "—", "due " + _followUpDay }
-                    : new[] { row.RefText, row.Title, row.State, row.AmountText, row.DateText, row.Detail };
-                if (q.Length > 0 && !string.Join(" ", cells).ToLowerInvariant().Contains(q)) continue;
-                int index = _grid.Rows.Add(cells);
+                int index = _grid.Rows.Add(row.Cells);
                 _grid.Rows[index].Tag = row.Id;
-                _grid.Rows[index].Cells["state"].Style.ForeColor = _followUps ? Theme.Amber : StateColor(_kind, row.State);
+                _grid.Rows[index].Cells["state"].Style.ForeColor = _followUps ? Theme.Amber : StateColor(_kind, row.Cells[2]);
             }
         }
         finally { _rendering = false; }
-        SelectRow(_editing?.Id);
+        SelectRow(_form.Editing?.Id);
     }
 
     private void SelectRow(string? id)
@@ -368,15 +365,14 @@ internal sealed class BusinessView : UserControl
         if (_rendering || _busy || _followUps || !_k7) return;
         if (_grid.CurrentRow?.Tag is not string id) return;
         var record = _records.FirstOrDefault(r => r.Id == id);
-        if (record is null || ReferenceEquals(record, _editing)) return;
+        if (record is null || ReferenceEquals(record, _form.Editing)) return;
         FillEditor(record);
     }
 
     private void ConfigureEditor()
     {
         _statusBox.Items.Clear();
-        string[] statuses = _kind switch { "leads" => BusinessActions.LeadStages, "quotes" => BusinessActions.QuoteStatuses, "invoices" => BusinessActions.InvoiceStatuses, _ => BusinessActions.OrderStatuses };
-        foreach (var s in statuses) _statusBox.Items.Add(s);
+        foreach (var s in BusinessEditor.Statuses(_kind)) _statusBox.Items.Add(s);
         bool lead = _kind == "leads";
         _nameLabel.Text = lead ? "Lead name" : "Customer";
         _statusLabel.Text = lead ? "Stage" : "Status";
@@ -389,56 +385,58 @@ internal sealed class BusinessView : UserControl
         UpdateActionButton();
     }
 
+    /// <summary>Copies the on-screen fields into the editor logic before it checks or builds a payload.</summary>
+    private void PullForm()
+    {
+        _form.Name = _nameBox.Text;
+        _form.Extra = _extraBox.Text;
+        _form.Source = _sourceBox.Text;
+        _form.ValueText = _valueBox.Text;
+        _form.Status = _statusBox.SelectedItem?.ToString() ?? "";
+        _form.Date = _dateBox.Text;
+        _form.Lines = _linesBox.Text;
+    }
+
+    /// <summary>Shows the editor logic's fields and title on screen.</summary>
+    private void PushForm()
+    {
+        _editTitle.Text = _form.Title;
+        _editTitle.ForeColor = Theme.Cyan;
+        _nameBox.Text = _form.Name;
+        _extraBox.Text = _form.Extra;
+        _sourceBox.Text = _form.Source;
+        _valueBox.Text = _form.ValueText;
+        _dateBox.Text = _form.Date;
+        _linesBox.Text = _form.Lines;
+        int index = _statusBox.Items.IndexOf(_form.Status);
+        _statusBox.SelectedIndex = index >= 0 ? index : 0;
+    }
+
     private void StartNew()
     {
         if (_busy || !_k7 || _followUps) return;
-        _editing = null;
+        _form.StartNew(_kind, DateTime.Today);
         ConfigureEditor();
+        PushForm();
         _rendering = true;
         try { _grid.ClearSelection(); } finally { _rendering = false; }
-        _nameBox.Text = ""; _extraBox.Text = ""; _sourceBox.Text = ""; _valueBox.Text = ""; _linesBox.Text = "";
-        _dateBox.Text = _kind == "leads" ? "" : BusinessActions.DefaultDueDate(DateTime.Today);
-        _statusBox.SelectedIndex = 0;
-        _editTitle.Text = "NEW " + (_kind == "leads" ? "LEAD" : _kind[..^1].ToUpperInvariant());
-        _editTitle.ForeColor = Theme.Cyan;
         _note.ForeColor = Theme.Dim;
-        _note.Text = _kind == "leads" ? "Fill in the lead and press SAVE." : $"Fill in the customer and at least one item line, then press SAVE. Due date defaults to 14 days from today.";
+        _note.Text = _kind == "leads" ? "Fill in the lead and press SAVE." : "Fill in the customer and at least one item line, then press SAVE. Due date defaults to 14 days from today.";
         _nameBox.Focus();
         UpdateActionButton();
     }
 
     private void FillEditor(BusinessRecord record)
     {
-        _editing = record;
+        _form.Load(_kind, record);
         ConfigureEditor();
-        _editTitle.Text = "EDIT " + (_kind == "leads" ? "LEAD" : _kind[..^1].ToUpperInvariant()) + (record.Number.Length > 0 ? " · " + record.Number : "");
-        _editTitle.ForeColor = Theme.Cyan;
-        _nameBox.Text = _kind == "leads" ? record.Name : record.Customer;
-        _extraBox.Text = _kind switch { "leads" => record.Contact, "orders" => record.Tracking, _ => record.Notes };
-        _sourceBox.Text = record.Source;
-        _dateBox.Text = _kind switch { "leads" => record.NextFollowUp, "quotes" => record.ValidUntil, "invoices" => record.DueDate, _ => "" };
-        _valueBox.Text = _kind == "leads" ? record.ValueUsd.ToString("0.##", CultureInfo.InvariantCulture) : "";
-        _linesBox.Text = _kind == "leads" ? record.Notes : BusinessActions.ItemsText(record.Items);
-        string state = record.State.ToLowerInvariant();
-        int index = _statusBox.Items.IndexOf(state);
-        _statusBox.SelectedIndex = index >= 0 ? index : 0;
+        PushForm();
         UpdateActionButton();
     }
 
     private void UpdateActionButton()
     {
-        string text = "";
-        if (_k7 && !_followUps && _editing is not null)
-        {
-            text = _kind switch
-            {
-                "leads" => BusinessActions.NextLeadStage(_editing.State) is not null ? "ADVANCE STAGE" : "",
-                "quotes" => _editing.Items.Count > 0 ? "MAKE INVOICE" : "",
-                "invoices" => _editing.State.ToLowerInvariant() != "paid" ? "MARK PAID" : "",
-                "orders" => BusinessActions.NextOrderStatus(_editing.State) is not null ? "ADVANCE ORDER" : "",
-                _ => "",
-            };
-        }
+        string text = _k7 && !_followUps ? _form.ActionLabel : "";
         _action.Text = text.Length > 0 ? text : "STEP";
         _action.Visible = text.Length > 0;
     }
@@ -462,37 +460,19 @@ internal sealed class BusinessView : UserControl
     private async Task SaveAsync()
     {
         if (_busy || !_k7 || _followUps) return;
-        string kind = _kind;
-        var existing = _editing;
-        Dictionary<string, object?> payload;
-        if (kind == "leads")
-        {
-            double value = 0;
-            string valueText = _valueBox.Text.Trim().Replace(",", ".");
-            if (valueText.Length > 0 && (!double.TryParse(valueText, NumberStyles.Float, CultureInfo.InvariantCulture, out value) || value < 0))
-            { Note("Value must be a number of 0 or more.", true); return; }
-            payload = BusinessActions.LeadPayload(existing, _nameBox.Text, _extraBox.Text, _sourceBox.Text, ComboText(_statusBox, "new"), value, _dateBox.Text, _linesBox.Text);
-            if (_nameBox.Text.Trim().Length == 0) { Note("Lead name is required.", true); return; }
-        }
-        else
-        {
-            if (!BusinessActions.TryParseItems(_linesBox.Text, out var items, out string error)) { Note(error, true); return; }
-            bool order = kind == "orders";
-            payload = BusinessActions.DocumentPayload(kind, existing, _nameBox.Text, ComboText(_statusBox, existing?.State ?? "draft"), _dateBox.Text, order ? _extraBox.Text : "", order ? "" : _extraBox.Text, items);
-            if (_nameBox.Text.Trim().Length == 0) { Note("Customer is required.", true); return; }
-        }
-        await SubmitAsync(kind, payload, null);
+        PullForm();
+        if (!_form.TryBuildPayload(out string kind, out var payload, out string error)) { Note(error, true); return; }
+        await SubmitAsync(kind, payload, null, null);
     }
 
     /// <summary>Sends one payload, then reloads the summary and the current list with the saved row selected.</summary>
-    private async Task SubmitAsync(string kind, Dictionary<string, object?> payload, string? switchToKind)
+    private async Task<bool> SubmitAsync(string kind, Dictionary<string, object?> payload, string? switchToKind, string? successNote)
     {
         _busy = true;
         SetButtons(false);
         try
         {
             var saved = await _runtime.Business.SaveAsync(kind, payload);
-            _editing = saved;
             _log("business", $"Saved {kind} record '{saved.Title}'.");
             _status("Business record saved.");
             if (switchToKind is not null && switchToKind != _kind)
@@ -506,16 +486,20 @@ internal sealed class BusinessView : UserControl
                 _editor.Visible = true;
                 ConfigureEditor();
             }
+            _form.Load(kind, saved);
             await LoadAllAsync();
-            Note("Saved " + saved.Title + (saved.Number.Length > 0 ? " (" + saved.Number + ")" : "") + ".", false);
+            Note(successNote ?? ("Saved " + saved.Title + (saved.Number.Length > 0 ? " (" + saved.Number + ")" : "") + "."), false);
+            return true;
         }
         catch (BridgeException e)
         {
             Note($"Could not save [{e.Code}]: {e.Message}", true);
+            return false;
         }
         catch (Exception e)
         {
             Note("Could not save: " + e.Message, true);
+            return false;
         }
         finally
         {
@@ -526,43 +510,16 @@ internal sealed class BusinessView : UserControl
 
     private async Task RunActionAsync()
     {
-        if (_busy || !_k7 || _followUps || _editing is null) return;
-        var record = _editing;
-        switch (_kind)
+        if (_busy || !_k7 || _followUps) return;
+        PullForm();
+        if (!_form.TryBuildAction(DateTime.Today, out string kind, out var payload, out string switchTo, out string note, out string error))
         {
-            case "leads":
-            {
-                string? next = BusinessActions.NextLeadStage(record.State);
-                if (next is null) return;
-                await SubmitAsync("leads", BusinessActions.AdvanceLead(record, next), null);
-                if (!_busy && _editing is not null && _editing.Id == record.Id) Note($"Lead moved to {next}.", false);
-                break;
-            }
-            case "orders":
-            {
-                string? next = BusinessActions.NextOrderStatus(record.State);
-                if (next is null) return;
-                await SubmitAsync("orders", BusinessActions.AdvanceOrder(record, next), null);
-                if (_editing is not null && _editing.Id == record.Id) Note($"Order moved to {next}.", false);
-                break;
-            }
-            case "quotes":
-            {
-                if (record.Items.Count == 0) { Note("Add at least one item line and save the quote first.", true); return; }
-                await SubmitAsync("invoices", BusinessActions.InvoiceFromQuote(record, BusinessActions.DefaultDueDate(DateTime.Today)), "invoices");
-                if (_kind == "invoices" && _editing is not null) Note($"Invoice {_editing.Number} created from quote {record.Number}. Due {_editing.DueDate}.", false);
-                break;
-            }
-            case "invoices":
-            {
-                await SubmitAsync("invoices", BusinessActions.InvoicePaid(record), null);
-                if (_editing is not null && _editing.Id == record.Id && _editing.State == "paid") Note("Invoice marked paid. No payment was taken here.", false);
-                break;
-            }
+            Note(error, true);
+            return;
         }
+        // The step note names the move (stage, status, invoice number), so show it after the save note.
+        if (await SubmitAsync(kind, payload, switchTo.Length > 0 ? switchTo : null, null)) Note(note, false);
     }
-
-    private static string ComboText(ComboBox box, string fallback) => box.SelectedItem?.ToString() ?? fallback;
 
     private static Color StateColor(string kind, string state)
     {
@@ -583,7 +540,7 @@ internal sealed class BusinessView : UserControl
         if (_grid.CurrentRow?.Tag is not string id || id.Length == 0) { Note("Pick a row to delete first.", true); return; }
         var record = _records.FirstOrDefault(r => r.Id == id);
         string label = record?.Title ?? _grid.CurrentRow.Cells["title"].Value?.ToString() ?? id;
-        string singular = _kind[..^1];
+        string singular = BusinessEditor.Singular(_kind);
         var answer = MessageBox.Show(this, $"Delete this {singular}?\n\n{label}\n\nIt is removed from business.json. This cannot be undone.", "Delete " + singular, MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2);
         if (answer != DialogResult.Yes) return;
         _busy = true;
@@ -593,7 +550,9 @@ internal sealed class BusinessView : UserControl
             await _runtime.Business.DeleteAsync(_kind, id);
             _log("business", $"Deleted {_kind} record '{label}'.");
             _status("Business record deleted.");
-            _editing = null;
+            _form.StartNew(_kind, DateTime.Today);
+            ConfigureEditor();
+            PushForm();
             await LoadAllAsync();
             Note("Deleted " + label + ".", false);
         }

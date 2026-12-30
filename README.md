@@ -57,7 +57,7 @@ Build the zero-setup installer with `powershell -ExecutionPolicy Bypass -File wi
 ```bash
 PYTHONPATH=python python3 -m compileall -q python/jarvis_ai
 PYTHONPATH=python python3 -m unittest discover -s python/tests      # 253 tests, pass (6 skipped)
-dotnet test tests/Jarvis.Core.Tests/Jarvis.Core.Tests.csproj          # 127 tests, pass (incl. real sidecar over stdio)
+dotnet test tests/Jarvis.Core.Tests/Jarvis.Core.Tests.csproj          # 129 tests, pass (incl. real sidecar over stdio)
 dotnet build src/Jarvis.App/Jarvis.App.csproj -p:EnableWindowsTargeting=true   # cross-compiles, not run
 dotnet build src/Jarvis.Setup/Jarvis.Setup.csproj                     # C# 5 compile check against net48 refs
 ```

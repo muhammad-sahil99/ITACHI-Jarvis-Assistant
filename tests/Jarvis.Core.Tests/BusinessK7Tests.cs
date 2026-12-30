@@ -86,6 +86,130 @@ public class BusinessK7Tests
     }
 
     [Fact]
+    public void Business_editor_validates_fields_search_and_action_labels()
+    {
+        var today = new DateTime(2026, 12, 30);
+        var editor = new BusinessEditor();
+
+        // NEW lead: defaults, empty name and bad value are refused before any save.
+        editor.StartNew("leads", today);
+        Assert.Equal("leads", editor.Kind);
+        Assert.Null(editor.Editing);
+        Assert.Equal("NEW LEAD", editor.Title);
+        Assert.Equal("new", editor.Status);
+        Assert.Equal("", editor.Date);
+        Assert.Equal("", editor.ActionLabel);
+        Assert.False(editor.TryBuildPayload(out _, out _, out string error));
+        Assert.Equal("Lead name is required.", error);
+        editor.Name = "Ada Lovelace";
+        editor.ValueText = "-5";
+        Assert.False(editor.TryBuildPayload(out _, out _, out error));
+        Assert.Contains("Value", error);
+        editor.ValueText = "1 200,50"; // space is not a number; a decimal comma is accepted
+        Assert.False(editor.TryBuildPayload(out _, out _, out error));
+        editor.ValueText = "1200,50";
+        editor.Status = "qualified";
+        editor.Extra = "ada@example.com";
+        editor.Source = "referral";
+        editor.Date = "2027-01-02";
+        editor.Lines = "wants a quote";
+        Assert.True(editor.TryBuildPayload(out string kind, out var leadPayload, out error));
+        Assert.Equal("leads", kind);
+        Assert.Equal(1200.5, leadPayload["value_usd"]);
+        Assert.Equal("qualified", leadPayload["stage"]);
+        Assert.Equal("wants a quote", leadPayload["notes"]);
+        Assert.False(leadPayload.ContainsKey("id"));
+
+        // NEW quote: due date defaults to 14 days from today; customer and item lines are checked.
+        editor.StartNew("quotes", today);
+        Assert.Equal("NEW QUOTE", editor.Title);
+        Assert.Equal("draft", editor.Status);
+        Assert.Equal("2027-01-13", editor.Date);
+        Assert.False(editor.TryBuildPayload(out _, out _, out error));
+        Assert.Equal("Customer is required.", error);
+        editor.Name = "Northwind";
+        Assert.False(editor.TryBuildPayload(out _, out _, out error));
+        Assert.Contains("at least one item line", error);
+        editor.Lines = "Audit | 2 | 125.25";
+        Assert.True(editor.TryBuildPayload(out kind, out var quotePayload, out error));
+        Assert.Equal("quotes", kind);
+        Assert.Equal("2027-01-13", quotePayload["valid_until"]);
+        var itemRows = Assert.IsType<List<Dictionary<string, object?>>>(quotePayload["items"]);
+        Assert.Equal("Audit", itemRows[0]["description"]);
+
+        // Orders have no date field and send tracking, not notes.
+        editor.StartNew("orders", today);
+        Assert.Equal("", editor.Date);
+        editor.Name = "Northwind";
+        editor.Extra = "TRK-9";
+        editor.Lines = "Audit | 2 | 125.25";
+        Assert.True(editor.TryBuildPayload(out kind, out var orderPayload, out error));
+        Assert.Equal("orders", kind);
+        Assert.Equal("TRK-9", orderPayload["tracking"]);
+        Assert.Equal("", orderPayload["notes"]);
+        Assert.False(orderPayload.ContainsKey("due_date"));
+
+        // Edit mode: fields come from the record, the title shows its number and the id is kept.
+        var invoice = new BusinessRecord
+        {
+            Id = "i1", Number = "INV-2026-0001", Customer = "Northwind", Status = "sent", DueDate = "2027-01-13", QuoteId = "q1",
+            Notes = "From quote Q-2026-0001", Items = new() { new BusinessItem { Description = "Audit", Qty = 2, UnitPriceUsd = 125.25, LineTotalUsd = 250.5 } },
+        };
+        editor.Load("invoices", invoice);
+        Assert.Equal("EDIT INVOICE · INV-2026-0001", editor.Title);
+        Assert.Equal("Northwind", editor.Name);
+        Assert.Equal("sent", editor.Status);
+        Assert.Equal("2027-01-13", editor.Date);
+        Assert.Equal("Audit | 2 | 125.25", editor.Lines);
+        Assert.Equal("From quote Q-2026-0001", editor.Extra);
+        Assert.Equal("MARK PAID", editor.ActionLabel);
+        Assert.True(editor.TryBuildPayload(out kind, out var editPayload, out error));
+        Assert.Equal("i1", editPayload["id"]);
+        Assert.Equal("q1", editPayload["quote_id"]);
+
+        // A paid invoice, a won lead, a lost lead and a delivered order have no next step.
+        editor.Load("invoices", new BusinessRecord { Id = "i2", Customer = "Northwind", Status = "paid", DueDate = "2027-01-13", Items = invoice.Items });
+        Assert.Equal("", editor.ActionLabel);
+        Assert.False(editor.TryBuildAction(today, out _, out _, out _, out _, out error));
+        Assert.Equal("This invoice is already paid.", error);
+        editor.Load("leads", new BusinessRecord { Id = "l1", Name = "Ada", Stage = "won" });
+        Assert.Equal("", editor.ActionLabel);
+        Assert.False(editor.TryBuildAction(today, out _, out _, out _, out _, out error));
+        Assert.Contains("won or lost", error);
+        editor.Load("leads", new BusinessRecord { Id = "l2", Name = "Ada", Stage = "lost" });
+        Assert.Equal("", editor.ActionLabel);
+        editor.Load("orders", new BusinessRecord { Id = "o1", Customer = "Northwind", Status = "delivered" });
+        Assert.Equal("", editor.ActionLabel);
+        // A quote with no items cannot become an invoice yet.
+        editor.Load("quotes", new BusinessRecord { Id = "q1", Number = "Q-2026-0001", Customer = "Northwind", Status = "accepted" });
+        Assert.Equal("", editor.ActionLabel);
+        Assert.False(editor.TryBuildAction(today, out _, out _, out _, out _, out error));
+        Assert.Contains("item line", error);
+
+        // Search keeps rows whose cells contain the text, in any letter case.
+        var records = new[]
+        {
+            new BusinessRecord { Id = "a", Number = "INV-2026-0001", Customer = "Northwind", Status = "sent", TotalUsd = 250.5, DueDate = "2027-01-13" },
+            new BusinessRecord { Id = "b", Number = "INV-2026-0002", Customer = "Contoso", Status = "paid", TotalUsd = 100, DueDate = "2026-12-01" },
+        };
+        Assert.Equal(2, BusinessEditor.Rows(records, false, "", "").Count);
+        var byCustomer = Assert.Single(BusinessEditor.Rows(records, false, "  northWIND ", ""));
+        Assert.Equal("a", byCustomer.Id);
+        Assert.Equal("250.50", byCustomer.Cells[3]);
+        Assert.Equal("2027-01-13", byCustomer.Cells[4]);
+        var byStatus = Assert.Single(BusinessEditor.Rows(records, false, "paid", ""));
+        Assert.Equal("b", byStatus.Id);
+        Assert.Empty(BusinessEditor.Rows(records, false, "no such record", ""));
+
+        // Follow-up rows show the due date and the day the list is for.
+        var due = new[] { new BusinessRecord { Id = "l1", Name = "Ada Lovelace", Stage = "follow-up", NextFollowUp = "2026-12-30" } };
+        var dueRow = Assert.Single(BusinessEditor.Rows(due, true, "ada", "2026-12-30"));
+        Assert.Equal(new[] { "—", "Ada Lovelace", "follow-up", "—", "2026-12-30", "due 2026-12-30" }, dueRow.Cells);
+        Assert.Single(BusinessEditor.Rows(due, true, "due 2026", "2026-12-30"));
+        Assert.Empty(BusinessEditor.Rows(due, true, "bob", "2026-12-30"));
+    }
+
+    [Fact]
     public void Business_actions_build_save_payloads_and_parse_item_lines()
     {
         // Item lines for the editor: one item per line, description | qty | price.
@@ -386,5 +510,151 @@ public class BusinessK7Tests
         var bad = await Assert.ThrowsAsync<BridgeException>(() => client.SaveAsync("leads", BusinessActions.LeadPayload(null, "  ", "", "", "new", 0, "", "")));
         Assert.Contains("name", bad.Message, StringComparison.OrdinalIgnoreCase);
         Assert.Equal(1, (await client.ListAsync("leads")).Count);
+    }
+
+    [Fact]
+    public async Task Business_screen_editor_and_quick_steps_run_against_the_real_sidecar()
+    {
+        string home = TestWorkspace.TempDir("k7-screen");
+        var options = new BridgeOptions
+        {
+            FileName = "python3",
+            Arguments = "-m jarvis_ai.sidecar",
+            WorkingDirectory = TestWorkspace.RepoRoot,
+            Environment = new Dictionary<string, string?>
+            {
+                ["PYTHONPATH"] = Path.Combine(TestWorkspace.RepoRoot, "python"),
+                ["JARVIS_HOME"] = home,
+                ["PYTHONDONTWRITEBYTECODE"] = "1",
+                ["PYTHONUNBUFFERED"] = "1",
+            },
+        };
+        await using var bridge = BridgeClient.Start(options);
+        await bridge.InitializeAsync();
+        var client = new BusinessClient(bridge);
+        var editor = new BusinessEditor();
+        var today = new DateTime(2026, 12, 30);
+
+        // The view's editor: NEW → fill fields → TryBuildPayload → business.save, the same calls SAVE makes.
+        editor.StartNew("leads", today);
+        editor.Name = "Ada Lovelace";
+        editor.Extra = "ada@example.com";
+        editor.Source = "referral";
+        editor.Status = "new";
+        editor.ValueText = "1200.50";
+        editor.Date = "2020-01-01";
+        editor.Lines = "wants an audit quote";
+        Assert.True(editor.TryBuildPayload(out string kind, out var payload, out string error), error);
+        var lead = await client.SaveAsync(kind, payload);
+        Assert.Equal("Ada Lovelace", lead.Title);
+        Assert.Equal(1200.5, lead.ValueUsd, 4);
+
+        // The row is selected again after the save; the editor loads it and offers ADVANCE STAGE.
+        var leads = await client.ListAsync("leads");
+        var leadRow = Assert.Single(BusinessEditor.Rows(leads.Records, false, "ada", ""));
+        Assert.Equal(lead.Id, leadRow.Id);
+        editor.Load("leads", leads.Records.Single(r => r.Id == leadRow.Id));
+        Assert.Equal("ADVANCE STAGE", editor.ActionLabel);
+        Assert.True(editor.TryBuildAction(today, out kind, out payload, out string switchTo, out string note, out error), error);
+        Assert.Equal("leads", kind);
+        Assert.Equal("", switchTo);
+        Assert.Equal("Lead moved to contacted.", note);
+        var moved = await client.SaveAsync(kind, payload);
+        Assert.Equal(lead.Id, moved.Id);
+        Assert.Equal("contacted", moved.State);
+        Assert.Equal("referral", moved.Source);
+        Assert.Equal("wants an audit quote", moved.Notes);
+        editor.Load("leads", moved);
+        Assert.Equal("ADVANCE STAGE", editor.ActionLabel);
+
+        // NEW quote with item lines → save → MAKE INVOICE switches the list to invoices.
+        editor.StartNew("quotes", today);
+        editor.Name = "Northwind";
+        editor.Status = "sent";
+        editor.Date = "2027-01-05";
+        editor.Extra = "annual check";
+        editor.Lines = "Audit | 2 | 125.25\r\nOn-site visit | 1 | 80";
+        Assert.True(editor.TryBuildPayload(out kind, out payload, out error), error);
+        Assert.Equal("quotes", kind);
+        var quote = await client.SaveAsync(kind, payload);
+        Assert.StartsWith("Q-", quote.Number);
+        Assert.Equal(330.5, quote.TotalUsd, 4);
+        editor.Load("quotes", quote);
+        Assert.Equal("MAKE INVOICE", editor.ActionLabel);
+        Assert.Equal("Audit | 2 | 125.25\r\nOn-site visit | 1 | 80.00", editor.Lines);
+        Assert.True(editor.TryBuildAction(today, out kind, out payload, out switchTo, out note, out error), error);
+        Assert.Equal("invoices", kind);
+        Assert.Equal("invoices", switchTo);
+        Assert.Contains("Invoice created from quote Q-", note);
+        Assert.Contains("Due 2027-01-13", note);
+        var invoice = await client.SaveAsync(kind, payload);
+        Assert.StartsWith("INV-", invoice.Number);
+        Assert.Equal("draft", invoice.State);
+        Assert.Equal(quote.Id, invoice.QuoteId);
+        Assert.Equal("2027-01-13", invoice.DueDate);
+        Assert.Equal(330.5, invoice.TotalUsd, 4);
+
+        // The invoice list shows the new row (search for its number), then MARK PAID.
+        var invoices = await client.ListAsync("invoices");
+        var invoiceRow = Assert.Single(BusinessEditor.Rows(invoices.Records, false, invoice.Number, ""));
+        Assert.Equal(invoice.Id, invoiceRow.Id);
+        Assert.Equal("330.50", invoiceRow.Cells[3]);
+        editor.Load("invoices", invoices.Records.Single(r => r.Id == invoiceRow.Id));
+        Assert.Equal("MARK PAID", editor.ActionLabel);
+        Assert.True(editor.TryBuildAction(today, out kind, out payload, out switchTo, out note, out error), error);
+        Assert.Equal("invoices", kind);
+        Assert.Equal("Invoice marked paid. No payment was taken here.", note);
+        var paid = await client.SaveAsync(kind, payload);
+        Assert.Equal(invoice.Id, paid.Id);
+        Assert.Equal("paid", paid.State);
+        Assert.True(paid.PaidAt > 0);
+        Assert.Equal(quote.Id, paid.QuoteId);
+        Assert.Equal(330.5, paid.TotalUsd, 4);
+        editor.Load("invoices", paid);
+        Assert.Equal("", editor.ActionLabel);
+        Assert.False(editor.TryBuildAction(today, out _, out _, out _, out _, out error));
+        Assert.Equal(0, (await client.SummaryAsync()).UnpaidInvoices);
+
+        // NEW order → ADVANCE ORDER; the tracking stays and the step note names the move.
+        editor.StartNew("orders", today);
+        editor.Name = "Northwind";
+        editor.Status = "placed";
+        editor.Extra = "TRK-9";
+        editor.Lines = "Audit | 2 | 125.25";
+        Assert.True(editor.TryBuildPayload(out kind, out payload, out error), error);
+        var order = await client.SaveAsync(kind, payload);
+        Assert.StartsWith("ORD-", order.Number);
+        Assert.Equal("TRK-9", order.Tracking);
+        editor.Load("orders", order);
+        Assert.Equal("ADVANCE ORDER", editor.ActionLabel);
+        Assert.True(editor.TryBuildAction(today, out kind, out payload, out switchTo, out note, out error), error);
+        Assert.Equal("Order moved to paid.", note);
+        var nextOrder = await client.SaveAsync(kind, payload);
+        Assert.Equal(order.Id, nextOrder.Id);
+        Assert.Equal("paid", nextOrder.State);
+        Assert.Equal("TRK-9", nextOrder.Tracking);
+
+        // A changed record from the editor keeps its id and number and shows the new value in the grid.
+        editor.Load("leads", moved);
+        editor.Status = "qualified";
+        editor.ValueText = "1500";
+        Assert.True(editor.TryBuildPayload(out kind, out payload, out error), error);
+        var qualified = await client.SaveAsync(kind, payload);
+        Assert.Equal(lead.Id, qualified.Id);
+        Assert.Equal("qualified", qualified.State);
+        Assert.Equal(1500, qualified.ValueUsd, 4);
+        var qualifiedRow = Assert.Single(BusinessEditor.Rows((await client.ListAsync("leads")).Records, false, "qualified", ""));
+        Assert.Equal("qualified", qualifiedRow.Cells[2]);
+        Assert.Equal("1500.00", qualifiedRow.Cells[3]);
+
+        // A lead with no name never reaches the sidecar from the editor.
+        editor.StartNew("leads", today);
+        Assert.False(editor.TryBuildPayload(out _, out _, out error));
+        Assert.Equal("Lead name is required.", error);
+        Assert.Equal(1, (await client.ListAsync("leads")).Count);
+
+        // Everything above is in the one local file the screen reads.
+        Assert.True(File.Exists(Path.Combine(home, "business.json")));
+        Assert.Contains("TRK-9", File.ReadAllText(Path.Combine(home, "business.json")));
     }
 }

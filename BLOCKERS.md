@@ -40,8 +40,9 @@ proceeds. Nothing in this file is claimed as working.
   WinForms view was only compiled; it was not viewed on Windows.
 - **K7 Business view**: the summary line, list picker, search, record grid, editor (add/change/delete),
   one-click steps (advance lead or order, make invoice from quote, mark invoice paid) and follow-ups
-  list use `BusinessClient` and `BusinessActions`, and are tested against the real sidecar in Core
-  tests. The WinForms view and its new left-rail button were only compiled; they were not viewed on Windows.
+  list use `BusinessClient`, `BusinessActions` and `BusinessEditor`. The editor flow and quick steps
+  are tested against the real sidecar in Core tests, without WinForms. The WinForms view and its new
+  left-rail button were only compiled; they were not viewed on Windows.
 - **Needs a cloud service**: a SaaS backend (J3) for accounts, licences, billing and sync
   was not built. JARVIS stays local-first. Auto-update with rollback (J1 gap) needs a
   release feed to download from and was not built.
@@ -93,7 +94,7 @@ proceeds. Nothing in this file is claimed as working.
 export PATH="$HOME/.dotnet:$PATH"        # .NET SDK 10.0.405 is installed in ~/.dotnet
 PYTHONPATH=python python3 -m compileall -q python/jarvis_ai
 PYTHONPATH=python python3 -m unittest discover -s python/tests       # 253 tests, 6 skipped
-dotnet test tests/Jarvis.Core.Tests/Jarvis.Core.Tests.csproj          # 127 tests
+dotnet test tests/Jarvis.Core.Tests/Jarvis.Core.Tests.csproj          # 129 tests
 dotnet build src/Jarvis.App/Jarvis.App.csproj -p:EnableWindowsTargeting=true
 dotnet build src/Jarvis.Setup/Jarvis.Setup.csproj
 ```
