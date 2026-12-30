@@ -15,6 +15,8 @@ public sealed class AppRuntime : IAsyncDisposable
     public string PythonExecutable { get; }
     public BridgeClient Bridge { get; }
     public ProviderClient Providers { get; }
+    /// <summary>K12: task time, tokens and cost report.</summary>
+    public UsageReportClient UsageReport { get; }
     public MemoryStore Memory { get; }
     public LeaseManager Leases { get; }
     public ApprovalBroker Approvals { get; }
@@ -32,6 +34,7 @@ public sealed class AppRuntime : IAsyncDisposable
     {
         Home = home; PythonDir = pythonDir; PythonExecutable = pythonExe; Bridge = bridge; Memory = memory; Leases = leases; Approvals = approvals; Prompts = prompts; Features = features; Permissions = permissions; Harness = harness; Brain = brain; Agents = agents;
         Providers = new ProviderClient(bridge);
+        UsageReport = new UsageReportClient(bridge);
     }
 
     public static AppRuntime Start()

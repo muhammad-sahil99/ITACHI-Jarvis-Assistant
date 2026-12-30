@@ -1,5 +1,6 @@
 using Jarvis.App.Ui;
 using Jarvis.Core.Bridge;
+using Jarvis.Core.Usage;
 
 namespace Jarvis.App.Views;
 
@@ -7,6 +8,8 @@ internal sealed class UsageView : UserControl
 {
     private readonly AppRuntime _runtime;
     private readonly DataGridView _grid = new();
+    private readonly DataGridView _taskGrid = new();
+    private readonly Label _taskSummary = Theme.MakeLabel("Task usage", Theme.Base, Theme.Text, 6, 0, 600, 24);
     private readonly Label _note = Theme.MakeLabel("", Theme.Small, Theme.Muted, 0, 0, 600, 20);
     private readonly GlowButton _refresh;
     private bool _busy;
@@ -17,20 +20,22 @@ internal sealed class UsageView : UserControl
         Dock = DockStyle.Fill;
         BackColor = Theme.Bg;
 
-        var root = new TableLayoutPanel { Dock = DockStyle.Fill, BackColor = Theme.Bg, ColumnCount = 1, RowCount = 3, Margin = new Padding(0) };
+        var root = new TableLayoutPanel { Dock = DockStyle.Fill, BackColor = Theme.Bg, ColumnCount = 1, RowCount = 5, Margin = new Padding(0) };
         root.RowStyles.Add(new RowStyle(SizeType.Absolute, 46));
-        root.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
+        root.RowStyles.Add(new RowStyle(SizeType.Percent, 42));
+        root.RowStyles.Add(new RowStyle(SizeType.Absolute, 30));
+        root.RowStyles.Add(new RowStyle(SizeType.Percent, 58));
         root.RowStyles.Add(new RowStyle(SizeType.Absolute, 28));
 
         var header = new Panel { Dock = DockStyle.Fill, BackColor = Theme.Bg };
         var title = Theme.MakeLabel("USAGE", Theme.Heading, Theme.Text, 2, 8, 110, 28);
-        var sub = Theme.MakeLabel("Local quota ledger per provider key and model. Cooldowns and remaining limits move routes automatically.", Theme.Small, Theme.Muted, 116, 15, 560, 20);
+        var sub = Theme.MakeLabel("Local quota ledger per provider key and model, plus task time, tokens and cost per agent turn. Cooldowns and remaining limits move routes automatically.", Theme.Small, Theme.Muted, 116, 15, 560, 20);
         _refresh = new GlowButton("REFRESH", ButtonKind.Ghost, 86) { Anchor = AnchorStyles.Top | AnchorStyles.Right };
         _refresh.Click += async (_, _) => await RefreshAsync();
         header.Controls.AddRange(new Control[] { title, sub, _refresh });
         header.Resize += (_, _) => { _refresh.Location = new Point(Math.Max(0, header.ClientSize.Width - _refresh.Width), 7); sub.Width = Math.Max(80, _refresh.Left - sub.Left - 8); };
 
-        var gridCard = new CardPanel { Dock = DockStyle.Fill, Padding = new Padding(6), Margin = new Padding(0, 0, 0, 8) };
+        var gridCard = new CardPanel { Dock = DockStyle.Fill, Padding = new Padding(6), Margin = new Padding(0, 0, 0, 6) };
         Theme.StyleGrid(_grid);
         _grid.Dock = DockStyle.Fill;
         _grid.Columns.AddRange(new DataGridViewColumn[]
@@ -40,11 +45,30 @@ internal sealed class UsageView : UserControl
             Theme.Column("cost", "Cost (USD)", 80, 70), Theme.Column("remaining", "Remaining", 150, 110), Theme.Column("status", "Status", 185, 120),
         });
         gridCard.Controls.Add(_grid);
+
+        // K12: task rows recorded by the agents — time, model calls, tokens and cost per turn.
+        _taskSummary.Dock = DockStyle.Fill;
+        _taskSummary.TextAlign = ContentAlignment.MiddleLeft;
+        _taskSummary.Margin = new Padding(0);
+
+        var taskCard = new CardPanel { Dock = DockStyle.Fill, Padding = new Padding(6), Margin = new Padding(0, 0, 0, 6) };
+        Theme.StyleGrid(_taskGrid);
+        _taskGrid.Dock = DockStyle.Fill;
+        _taskGrid.Columns.AddRange(new DataGridViewColumn[]
+        {
+            Theme.Column("when", "When", 100, 85), Theme.Column("agent", "Agent", 80, 70), Theme.Column("task", "Task", 240, 150),
+            Theme.Column("status", "Status", 80, 70), Theme.Column("duration", "Time (s)", 70, 65), Theme.Column("calls", "Calls", 55, 55),
+            Theme.Column("tokens", "Tokens", 80, 70), Theme.Column("cost", "Cost (USD)", 85, 75),
+        });
+        taskCard.Controls.Add(_taskGrid);
+
         _note.Dock = DockStyle.Fill;
 
         root.Controls.Add(header, 0, 0);
         root.Controls.Add(gridCard, 0, 1);
-        root.Controls.Add(_note, 0, 2);
+        root.Controls.Add(_taskSummary, 0, 2);
+        root.Controls.Add(taskCard, 0, 3);
+        root.Controls.Add(_note, 0, 4);
         Controls.Add(root);
         _ = RefreshAsync();
     }
@@ -53,6 +77,16 @@ internal sealed class UsageView : UserControl
     {
         if (_busy || IsDisposed) return;
         _busy = true;
+        try
+        {
+            await RefreshQuotaAsync();
+            await RefreshTasksAsync();
+        }
+        finally { _busy = false; }
+    }
+
+    private async Task RefreshQuotaAsync()
+    {
         try
         {
             var quota = await _runtime.Providers.GetQuotaAsync();
@@ -83,6 +117,38 @@ internal sealed class UsageView : UserControl
             _note.ForeColor = Theme.Red;
             _note.Text = "Could not load usage: " + e.Message;
         }
-        finally { _busy = false; }
+    }
+
+    private async Task RefreshTasksAsync()
+    {
+        _taskGrid.Rows.Clear();
+        if (!_runtime.Features.IsEnabled("K12"))
+        {
+            _taskSummary.ForeColor = Theme.Muted;
+            _taskSummary.Text = "Task usage is off. Turn on the K12 switch to record task time, tokens and cost.";
+            return;
+        }
+        try
+        {
+            var report = await _runtime.UsageReport.GetAsync();
+            var tasks = report.Tasks;
+            foreach (var row in tasks.Records)
+            {
+                int index = _taskGrid.Rows.Add(row.When, row.Agent, row.Label, row.Status, row.DurationS.ToString("0.00"), row.ModelCalls, row.Tokens, row.CostUsd.ToString("0.0000"));
+                _taskGrid.Rows[index].Cells["status"].Style.ForeColor = row.Ok ? Theme.Muted : row.Status == "blocked" ? Theme.Amber : Theme.Red;
+            }
+            _taskSummary.ForeColor = tasks.Error.Length > 0 ? Theme.Red : Theme.Text;
+            _taskSummary.Text = tasks.Error.Length > 0 ? "Task usage could not be read: " + tasks.Error : "Task usage · " + tasks.Summary;
+        }
+        catch (BridgeException e)
+        {
+            _taskSummary.ForeColor = Theme.Red;
+            _taskSummary.Text = $"Could not load task usage [{e.Code}]: {e.Message}";
+        }
+        catch (Exception e)
+        {
+            _taskSummary.ForeColor = Theme.Red;
+            _taskSummary.Text = "Could not load task usage: " + e.Message;
+        }
     }
 }
