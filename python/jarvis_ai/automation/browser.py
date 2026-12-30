@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import collections
+import contextlib
 import json
 import os
 import random
@@ -14,12 +15,13 @@ import re
 import threading
 import time
 import urllib.parse
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
 from .guard import safe_filename, snapshot_text
-from .humanize import DEFAULT_TIMING, Timing, bezier_path, reading_delay, scroll_plan, typing_plan
+from .humanize import DEFAULT_TIMING, Timing, bezier_path, reading_delay, scroll_plan, timing_preset, typing_plan
 from .pacing import MAX_WAIT_S, PacingTable
 from .safety import InputPaused
 
@@ -271,7 +273,9 @@ class HumanBrowser:
                  should_stop: Callable[[], bool] | None = None):
         self.profile_dir = Path(profile_dir)
         self.headless = headless
-        self.timing = timing
+        self._timing_default = timing
+        # Per-operation timing override; each async task gets its own value.
+        self._timing_override: ContextVar[Timing | None] = ContextVar(f"jarvis_timing_{id(self)}", default=None)
         self.max_tabs = max_tabs
         self._feature = features or (lambda _fid: True)
         self._emit = emit or (lambda _name, _data: None)
@@ -295,6 +299,36 @@ class HumanBrowser:
         self._counter = 0
         self._started = False
         self._closing = False
+
+    @property
+    def timing(self) -> Timing:
+        override = self._timing_override.get()
+        return override if override is not None else self._timing_default
+
+    @timing.setter
+    def timing(self, value: Timing) -> None:
+        self._timing_default = value
+
+    @contextlib.contextmanager
+    def _timing_scope(self, value: Any):
+        """Apply a timing preset ('normal' or 'fast') for one operation only."""
+        if not value:
+            yield
+            return
+        try:
+            preset = timing_preset(value)
+        except ValueError as exc:
+            raise BrowserError("bad_request", str(exc)) from exc
+        token = self._timing_override.set(preset)
+        try:
+            yield
+        finally:
+            self._timing_override.reset(token)
+
+    def tab_host(self, tab_id: str) -> str:
+        """Host of the page open in this tab, or '' when the tab is unknown."""
+        tab = self._tabs.get(tab_id)
+        return _host_of(tab.page.url) if tab is not None else ""
 
     # ---------- event loop thread ----------
     def _thread_main(self) -> None:
@@ -1581,7 +1615,8 @@ class HumanBrowser:
         async def one(op: dict[str, Any]) -> dict[str, Any]:
             async with sem:
                 try:
-                    return {"ok": True, "result": await self._dispatch(op)}
+                    with self._timing_scope(op.get("timing")):
+                        return {"ok": True, "result": await self._dispatch(op)}
                 except BrowserError as exc:
                     return {"ok": False, "error": {"code": exc.code, "message": exc.message}}
 
@@ -1689,7 +1724,8 @@ class HumanBrowser:
 
     async def _execute(self, op: dict[str, Any]) -> dict[str, Any]:
         self._require_async_started()
-        return await self._dispatch(op)
+        with self._timing_scope(op.get("timing")):
+            return await self._dispatch(op)
 
     def _require_async_started(self) -> None:
         if not self._started:

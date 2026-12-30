@@ -59,6 +59,37 @@ internal static class VoiceIo
         Mci("close " + PlayAlias);
     }
 
+    /// <summary>F1: the MCI playback state: "playing", "paused", "stopped" or "" when unknown.</summary>
+    public static string PlaybackMode()
+    {
+        if (!Supported) return "";
+        try
+        {
+            var buffer = new StringBuilder(32);
+            int code = mciSendString("status " + PlayAlias + " mode", buffer, buffer.Capacity, IntPtr.Zero);
+            return code == 0 ? buffer.ToString().Trim().ToLowerInvariant() : "";
+        }
+        catch (Exception e) when (e is DllNotFoundException or EntryPointNotFoundException)
+        {
+            return "";
+        }
+    }
+
+    /// <summary>
+    /// F1: wait until MCI reports that the clip is no longer playing. MCI gives no end
+    /// callback, so this checks its real state instead of guessing from the text length.
+    /// </summary>
+    public static async Task<string?> WaitForPlaybackEndAsync(Func<bool> stillCurrent, CancellationToken cancel = default)
+    {
+        while (true)
+        {
+            if (cancel.IsCancellationRequested || !stillCurrent()) return null;
+            if (PlaybackMode() != "playing") return null;
+            try { await Task.Delay(75, cancel).ConfigureAwait(true); }
+            catch (OperationCanceledException) { return null; }
+        }
+    }
+
     public static string StartRecording()
     {
         if (!Supported) return "Audio needs Windows.";

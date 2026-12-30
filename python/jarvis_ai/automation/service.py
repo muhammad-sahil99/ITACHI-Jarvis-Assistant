@@ -4,6 +4,7 @@ from __future__ import annotations
 import contextlib
 import os
 import threading
+import time
 import urllib.parse
 from pathlib import Path
 from typing import Any
@@ -11,6 +12,7 @@ from typing import Any
 from .browser import BrowserError, HumanBrowser
 from .desktop_win import DesktopError, WindowsDesktopDriver
 from .geometry import GeometryError, pixel_to_grid
+from .humanize import normalize_timing
 from .pacing import PacingTable
 from .safety import InputPaused
 
@@ -183,12 +185,35 @@ class AutomationService:
                     raise ActionError("desktop_unavailable", f"The desktop driver could not start: {type(exc).__name__}") from exc
             return self._desktop
 
+    def _pacing_table(self) -> PacingTable:
+        if self._pacing is None:
+            self._pacing = PacingTable(self.home)
+        return self._pacing
+
+    def _timing_host(self, browser: Any, args: dict[str, Any]) -> str:
+        """Site for the fast-timing safety check: the action URL, or the tab's open page."""
+        url = str(args.get("url") or "")
+        if url:
+            try:
+                host = (urllib.parse.urlsplit(url).hostname or "").lower()
+            except ValueError:
+                host = ""
+            if host:
+                return host
+        tab_id = str(args.get("tab_id") or "")
+        getter = getattr(browser, "tab_host", None)
+        if tab_id and callable(getter):
+            try:
+                return str(getter(tab_id) or "").lower()
+            except Exception:
+                return ""
+        return ""
+
     def browser(self, profile: str = "default", headless: bool = False) -> HumanBrowser:
         profile = "".join(ch for ch in (profile or "default") if ch.isalnum() or ch in "-_") or "default"
         with self._lock:
             if profile not in self._browsers:
-                if self._pacing is None:
-                    self._pacing = PacingTable(self.home)
+                self._pacing_table()
                 self._browsers[profile] = HumanBrowser(
                     self.home / "browser-profiles" / profile, headless=headless,
                     features=self._feature, emit=self.emit, pacing=self._pacing,
@@ -482,13 +507,34 @@ class AutomationService:
         feature = OP_FEATURES.get(op)
         if feature and not self._feature(feature):
             raise ActionError("feature_disabled", f"The {feature} feature switch is off.")
+        # Timing preset per browser action: "normal" (default) or "fast" for safe sites.
+        timing = original.pop("timing", None)
+        try:
+            timing_name = normalize_timing(timing)
+        except ValueError as exc:
+            raise ActionError("bad_request", str(exc)) from exc
+        if timing_name == "fast":
+            if not self._feature("B7"):
+                raise ActionError("feature_disabled", "The B7 feature switch is off.")
+            host = self._timing_host(browser, original)
+            if not host:
+                raise ActionError("bad_request", "Fast timing needs a known site address.")
+            if not self._pacing_table().allows_fast(host, time.time()):
+                raise ActionError("rate_limited", f"{host} needs the normal pace. Fast timing is only for sites with no rate-limit record.")
+        if op == "parallel":
+            inner = original.get("ops") or []
+            if isinstance(inner, list):
+                # One timing preset for the whole batch; inner ops may not override it.
+                for item in inner:
+                    if isinstance(item, dict) and item.get("timing") not in (None, "", "normal"):
+                        raise ActionError("bad_request", "Set timing on the parallel call, not on its steps.")
         if op == "target_plan":
             return self._target_plan(browser, original)
         if op == "screenshot":
-            return browser.execute({"op": "screenshot", "args": {k: v for k, v in original.items() if k not in ("profile", "headless")}})
+            return browser.execute({"op": "screenshot", "args": {k: v for k, v in original.items() if k not in ("profile", "headless")}, "timing": timing_name})
         if op in ("extract_table", "extract_list", "extract_paginated"):
             call = {k: v for k, v in original.items() if k not in ("profile", "headless", "format", "output", "filename")}
-            result = browser.execute({"op": op, "args": call})
+            result = browser.execute({"op": op, "args": call, "timing": timing_name})
             return self._maybe_export(op, result, original)
         if op == "open_tab":
             op, call = "open_tab", {k: original.get(k) for k in ("url", "tab_id", "worker") if original.get(k) is not None}
@@ -519,6 +565,8 @@ class AutomationService:
             ops = original.get("ops") or []
             if not isinstance(ops, list) or not ops:
                 raise ActionError("bad_request", "Parallel browser work needs a non-empty list of operations.")
+            if timing_name != "normal":
+                ops = [{**item, "timing": timing_name} if isinstance(item, dict) else item for item in ops]
             results = browser.run_parallel(ops, int(original.get("max_concurrency") or 4), timeout=float(original.get("timeout") or 150))
             return {"ok": all(r.get("ok") for r in results), "results": results}
         elif op == "list_tabs":
@@ -531,10 +579,10 @@ class AutomationService:
             call = {k: v for k, v in original.items() if k not in ("profile", "headless")}
             if op not in ("open_window", "hover", "drag", "check", "upload", "canvas_click", "tab_group", "history", "bookmarks", "zoom", "downloads", "claim_tab", "release_tab", "watch_add", "watch_list", "watch_remove", "network", "locate"):
                 raise ActionError("unknown_action", f"Unknown browser action: {method}")
-            return browser.execute({"op": op, "args": call})
+            return browser.execute({"op": op, "args": call, "timing": timing_name})
         if original.get("worker") is not None and call.get("worker") is None:
             call["worker"] = original.get("worker")
-        return browser.execute({"op": op, "args": call})
+        return browser.execute({"op": op, "args": call, "timing": timing_name})
 
     def _maybe_export(self, op: str, result: dict[str, Any], args: dict[str, Any]) -> dict[str, Any]:
         fmt = str(args.get("format") or args.get("output") or "rows").strip().lower()

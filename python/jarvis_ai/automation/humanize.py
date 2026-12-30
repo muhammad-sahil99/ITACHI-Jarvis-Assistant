@@ -25,6 +25,31 @@ class Timing:
 
 DEFAULT_TIMING = Timing()
 
+# A faster rhythm for sites with no rate-limit record. Per-site pacing still applies.
+FAST_TIMING = Timing(
+    move_step_ms=(1.5, 4.0),
+    hover_ms=(12.0, 35.0),
+    press_ms=(18.0, 40.0),
+    read_ms=(15.0, 45.0),
+    key_ms=(6.0, 16.0),
+    punctuation_ms=(20.0, 55.0),
+    space_ms=(10.0, 28.0),
+    scroll_pause_ms=(15.0, 45.0),
+)
+TIMING_PRESETS = {"normal": DEFAULT_TIMING, "fast": FAST_TIMING}
+
+
+def normalize_timing(name: object) -> str:
+    """Return 'normal' or 'fast'. Any other value is rejected."""
+    key = "normal" if name in (None, "") else str(name).strip().lower()
+    if key not in TIMING_PRESETS:
+        raise ValueError("timing must be normal or fast.")
+    return key
+
+
+def timing_preset(name: object) -> Timing:
+    return TIMING_PRESETS[normalize_timing(name)]
+
 
 def _ease(t: float) -> float:
     # Smooth acceleration and deceleration, similar to a hand on a mouse.

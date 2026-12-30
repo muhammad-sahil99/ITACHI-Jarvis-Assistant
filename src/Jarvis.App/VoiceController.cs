@@ -20,7 +20,7 @@ internal sealed class VoiceController
     private bool _speaking, _listening, _recording, _busy, _localListening;
     private int _speakSerial;
     private string _recordingPath = "";
-    private CancellationTokenSource? _listenCts;
+    private CancellationTokenSource? _listenCts, _speakCts;
 
     public VoiceController(AppRuntime runtime, SoundBank sounds)
     {
@@ -112,6 +112,8 @@ internal sealed class VoiceController
     public void Interrupt()
     {
         _speakSerial++;
+        // F1: stop the pending sentence synthesis or playback wait of the old reply.
+        try { _speakCts?.Cancel(); } catch { }
         if (_speaking)
         {
             VoiceIo.StopPlayback();
@@ -156,32 +158,37 @@ internal sealed class VoiceController
             if (!_available) return _note.Length > 0 ? _note : "Natural voice needs an OpenAI key in Models.";
         }
         if (_busy) return "A voice request is already running.";
-        _busy = true;
+        var chunks = ReplySpeech.Split(text);
+        if (chunks.Count == 0) return null;
+        // A new reply replaces the old speech: interruption, never two voices at once.
+        Interrupt();
+        int serial = ++_speakSerial;
+        var cts = new CancellationTokenSource();
+        _speakCts = cts;
         try
         {
-            // A new reply replaces the old speech: interruption, never two voices at once.
-            Interrupt();
-            var data = await _runtime.Bridge.CallAsync("voice.speak", new Dictionary<string, object?> { ["text"] = text }, TimeSpan.FromSeconds(90)).ConfigureAwait(true);
-            string path = Str(data, "path");
-            if (path.Length == 0) return "The voice provider returned no audio file.";
-            string error = VoiceIo.PlayFile(path);
-            if (error.Length > 0) return error;
-            _speaking = true;
-            int serial = ++_speakSerial;
-            Notify();
-            // MCI gives no end callback. Estimate the end from the text length; a newer
-            // reply or an interruption bumps the serial, so a stale timer does nothing.
-            int ms = (int)(Math.Clamp(text.Length / 14.0, 1.5, 60.0) * 1000);
-            _ = Task.Run(async () =>
-            {
-                await Task.Delay(ms).ConfigureAwait(false);
-                if (serial == _speakSerial)
+            // F1: one TTS call per sentence, synthesized ahead while the last clip plays.
+            string? error = await ChunkSpeechRunner.RunAsync(
+                chunks,
+                synthesize: async (chunk, ct) =>
                 {
-                    _speaking = false;
+                    var data = await _runtime.Bridge.CallAsync("voice.speak", new Dictionary<string, object?> { ["text"] = chunk }, TimeSpan.FromSeconds(90), ct).ConfigureAwait(true);
+                    string path = Str(data, "path");
+                    return new SpeechAudio(path, path.Length == 0 ? "The voice provider returned no audio file." : null);
+                },
+                playToEnd: async (path, ct) =>
+                {
+                    if (serial != _speakSerial) return null;
+                    string playError = VoiceIo.PlayFile(path);
+                    if (playError.Length > 0) return playError;
+                    _speaking = true;
                     Notify();
-                }
-            });
-            return null;
+                    // Real end of playback from the audio device, not a guessed text length.
+                    return await VoiceIo.WaitForPlaybackEndAsync(() => serial == _speakSerial, ct).ConfigureAwait(true);
+                },
+                cancel: cts.Token).ConfigureAwait(true);
+            // A newer reply or an interruption owns the state now.
+            return serial == _speakSerial ? error : null;
         }
         catch (BridgeException e)
         {
@@ -193,8 +200,16 @@ internal sealed class VoiceController
         }
         finally
         {
-            _busy = false;
-            Notify();
+            if (ReferenceEquals(_speakCts, cts)) _speakCts = null;
+            cts.Dispose();
+            if (serial == _speakSerial)
+            {
+                if (_speaking)
+                {
+                    _speaking = false;
+                    Notify();
+                }
+            }
         }
     }
 
@@ -214,6 +229,8 @@ internal sealed class VoiceController
         if (_busy) return new VoiceInputOutcome { Error = "A voice request is already running." };
         if (_recording) return new VoiceInputOutcome { Error = "The microphone is already recording." };
         _busy = true;
+        // A new MIC press stops any reply that is still playing or synthesizing.
+        if (_speaking) Interrupt();
         bool local = LocalSpeech;
         var cts = new CancellationTokenSource();
         _listenCts = cts;

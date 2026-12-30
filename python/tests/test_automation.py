@@ -3,7 +3,7 @@ import unittest
 
 from jarvis_ai.automation.browser import BrowserError, checked_url
 from jarvis_ai.automation.geometry import GeometryError, fit_size, grid_to_pixel, pixel_to_grid, region_rect
-from jarvis_ai.automation.humanize import bezier_path, scroll_plan, typing_plan, Timing
+from jarvis_ai.automation.humanize import DEFAULT_TIMING, FAST_TIMING, bezier_path, normalize_timing, reading_delay, scroll_plan, timing_preset, typing_plan, Timing
 from jarvis_ai.automation.safety import MovementWatch, distance, moved_during_action, pointer_mode
 from jarvis_ai.connectors.http_api import ApiConnector, NotionConnector
 
@@ -83,6 +83,27 @@ class HumanizeTests(unittest.TestCase):
         normalized = typing_plan("a\r\nb", random.Random(5))
         self.assertNotIn("\r", "".join(chunk for chunk, _ in normalized))
         self.assertIn("\n", [chunk for chunk, _ in normalized])
+
+    def test_fast_preset_is_valid_and_faster_than_normal(self):
+        self.assertIs(timing_preset("normal"), DEFAULT_TIMING)
+        self.assertIs(timing_preset("fast"), FAST_TIMING)
+        self.assertIs(timing_preset(None), DEFAULT_TIMING)
+        self.assertEqual(normalize_timing(" FAST "), "fast")
+        with self.assertRaises(ValueError):
+            timing_preset("turbo")
+        for field in ("move_step_ms", "hover_ms", "press_ms", "read_ms", "key_ms", "punctuation_ms", "space_ms", "scroll_pause_ms"):
+            fast_lo, fast_hi = getattr(FAST_TIMING, field)
+            slow_lo, slow_hi = getattr(DEFAULT_TIMING, field)
+            self.assertGreater(fast_lo, 0)
+            self.assertLessEqual(fast_lo, fast_hi)
+            self.assertLessEqual(fast_hi, slow_lo, field)
+        text = "Hello, world! This is a longer sentence for the typing plan."
+        slow = typing_plan(text, random.Random(11), DEFAULT_TIMING)
+        fast = typing_plan(text, random.Random(11), FAST_TIMING)
+        self.assertEqual(len(slow), len(fast))
+        self.assertTrue(all(f <= s for (_, f), (_, s) in zip(fast, slow)))
+        self.assertLess(sum(d for _, d in fast), sum(d for _, d in slow) * 0.5)
+        self.assertLess(reading_delay(random.Random(4), FAST_TIMING), reading_delay(random.Random(4), DEFAULT_TIMING))
 
     def test_scroll_plan_sums_to_requested_direction(self):
         plan = scroll_plan(870, random.Random(2))

@@ -44,6 +44,17 @@ class PacingTests(unittest.TestCase):
         (self.home / "pacing.json").write_text(json.dumps({"default": {"min_interval_s": "fast"}}), encoding="utf-8")
         self.assertEqual(PacingTable(self.home).min_interval("example.com"), 1.0)
 
+    def test_fast_timing_is_allowed_only_for_sites_with_the_default_pace_and_no_cooldown(self):
+        table = PacingTable(self.home)
+        self.assertTrue(table.allows_fast("example.com", 100.0))
+        self.assertFalse(table.allows_fast("", 100.0))
+        table.note_response("slow.example", 429, "30", 100.0)
+        self.assertFalse(table.allows_fast("slow.example", 101.0))
+        self.assertTrue(table.allows_fast("slow.example", 131.0))
+        (self.home / "pacing.json").write_text(json.dumps({"sites": {"careful.example": {"min_interval_s": 3}}}), encoding="utf-8")
+        self.assertFalse(PacingTable(self.home).allows_fast("www.careful.example", 100.0))
+        self.assertTrue(PacingTable(self.home).allows_fast("other.example", 100.0))
+
     def test_429_and_503_set_a_cooldown_from_retry_after(self):
         table = PacingTable(self.home)
         self.assertEqual(table.note_response("site.test", 404, "7", 100.0), 0.0)
@@ -237,6 +248,76 @@ class ServiceTests(unittest.TestCase):
         service = self._service(_FakeBrowser())
         out = service.execute("browser.extract_list", {"tab_id": "tab-1", "format": "csv"})
         self.assertIn("Apple", Path(out["file"]).read_text(encoding="utf-8"))
+
+    def test_fast_timing_is_passed_to_a_safe_site_and_rejected_on_a_paced_site(self):
+        class TimingBrowser:
+            def __init__(self, host="safe.example"):
+                self.host = host
+                self.ops = []
+
+            def tab_host(self, tab_id):
+                return self.host
+
+            def execute(self, op):
+                self.ops.append(op)
+                return {"ok": True, "method": "browser.click"}
+
+        fake = TimingBrowser()
+        service = self._service(fake)
+        service.execute("browser.click", {"tab_id": "tab-1", "name": "Go"})
+        self.assertEqual(fake.ops[-1]["timing"], "normal")
+        self.assertNotIn("timing", fake.ops[-1]["args"])
+        service.execute("browser.click", {"tab_id": "tab-1", "name": "Go", "timing": "fast"})
+        self.assertEqual(fake.ops[-1]["timing"], "fast")
+        service.execute("browser.open_tab", {"url": "https://other.example/", "timing": "fast"})
+        self.assertEqual(fake.ops[-1]["timing"], "fast")
+        with self.assertRaises(ActionError) as bad:
+            service.execute("browser.click", {"tab_id": "tab-1", "name": "Go", "timing": "turbo"})
+        self.assertEqual(bad.exception.code, "bad_request")
+
+        # A 429 cooldown or a stricter pacing.json rule forces normal timing.
+        service._pacing_table().note_response("safe.example", 429, "30", __import__("time").time())
+        with self.assertRaises(ActionError) as limited:
+            service.execute("browser.click", {"tab_id": "tab-1", "name": "Go", "timing": "fast"})
+        self.assertEqual(limited.exception.code, "rate_limited")
+        (self.home / "pacing.json").write_text(json.dumps({"sites": {"safe.example": {"min_interval_s": 3}}}), encoding="utf-8")
+        service._pacing = PacingTable(self.home)
+        with self.assertRaises(ActionError) as paced:
+            service.execute("browser.click", {"tab_id": "tab-1", "name": "Go", "timing": "fast"})
+        self.assertEqual(paced.exception.code, "rate_limited")
+
+        # Fast timing needs a known site, and the B7 switch.
+        unknown = TimingBrowser(host="")
+        service._pacing = None
+        service.browser = lambda *a, **k: unknown  # type: ignore[assignment]
+        with self.assertRaises(ActionError) as nohost:
+            service.execute("browser.click", {"tab_id": "tab-1", "name": "Go", "timing": "fast"})
+        self.assertEqual(nohost.exception.code, "bad_request")
+        off = AutomationService(self.home, features=lambda fid: fid != "B7")
+        off.browser = lambda *a, **k: fake  # type: ignore[assignment]
+        with self.assertRaises(ActionError) as disabled:
+            off.execute("browser.click", {"tab_id": "tab-1", "name": "Go", "timing": "fast"})
+        self.assertEqual(disabled.exception.code, "feature_disabled")
+
+    def test_parallel_batch_takes_one_timing_and_rejects_step_overrides(self):
+        class ParallelBrowser:
+            def __init__(self):
+                self.batches = []
+
+            def tab_host(self, tab_id):
+                return "safe.example"
+
+            def run_parallel(self, ops, max_concurrency=4, timeout=150.0):
+                self.batches.append(ops)
+                return [{"ok": True} for _ in ops]
+
+        fake = ParallelBrowser()
+        service = self._service(fake)
+        service.execute("browser.parallel", {"tab_id": "tab-1", "ops": [{"op": "read", "args": {"tab_id": "tab-1"}}], "timing": "fast"})
+        self.assertEqual(fake.batches[-1][0]["timing"], "fast")
+        with self.assertRaises(ActionError) as bad:
+            service.execute("browser.parallel", {"tab_id": "tab-1", "ops": [{"op": "read", "args": {"tab_id": "tab-1"}, "timing": "fast"}]})
+        self.assertEqual(bad.exception.code, "bad_request")
 
 
 class GatingTests(unittest.TestCase):

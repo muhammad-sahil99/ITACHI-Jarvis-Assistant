@@ -95,6 +95,15 @@ class PacingTable:
         until = self._cooldown_until.get((host or "").lower(), 0.0)
         return max(0.0, until - now)
 
+    def allows_fast(self, host: str, now: float) -> bool:
+        """Fast timing is safe only for a site with no cooldown and no stricter pace."""
+        host = (host or "").lower().rstrip(".")
+        if not host:
+            return False
+        if self.cooldown_left(host, now) > 0:
+            return False
+        return self.min_interval(host) <= DEFAULT_MIN_INTERVAL_S
+
     def note_response(self, host: str, status: int, retry_after: Any, now: float) -> float:
         """Record a 429/503 answer. Returns the cooldown seconds that now apply."""
         host = (host or "").lower()

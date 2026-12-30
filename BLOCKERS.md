@@ -102,8 +102,8 @@ proceeds. Nothing in this file is claimed as working.
 ```bash
 export PATH="$HOME/.dotnet:$PATH"        # .NET SDK 10.0.405 is installed in ~/.dotnet
 PYTHONPATH=python python3 -m compileall -q python/jarvis_ai
-PYTHONPATH=python python3 -m unittest discover -s python/tests       # 288 tests, 6 skipped
-dotnet test tests/Jarvis.Core.Tests/Jarvis.Core.Tests.csproj          # 145 tests
+PYTHONPATH=python python3 -m unittest discover -s python/tests       # 292 tests, 6 skipped
+dotnet test tests/Jarvis.Core.Tests/Jarvis.Core.Tests.csproj          # 162 tests
 dotnet build src/Jarvis.App/Jarvis.App.csproj -p:EnableWindowsTargeting=true
 dotnet build src/Jarvis.Setup/Jarvis.Setup.csproj
 ```

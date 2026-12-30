@@ -244,7 +244,7 @@ internal sealed class ChatView : UserControl
             _log("voice", "Voice reply failed: " + error);
             _status("Voice reply failed. The text answer is above.");
         }
-        else _status("Speaking. Press MIC to interrupt and talk.");
+        else _status("The voice reply finished. Press MIC to talk.");
     }
 
     private void Append(string role, string text)
